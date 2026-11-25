@@ -7,7 +7,8 @@
 | 文件 | 作用 |
 |---|---|
 | `droptowin.py` | **服务主程序**（单文件，约 2000 行）：HTTP 服务 0.0.0.0:8899、网页界面、剪贴板读写（ctypes）、文件落盘、快捷指令配置页 |
-| `watchdog.py` | **守护进程**：每 30 秒探测 8899 端口，服务挂了自动拉起；用 8897 端口做单实例锁，重复启动直接退出 |
+| `watchdog.py` | **守护进程 + 托盘宿主**：每 30 秒探测 8899 端口，服务挂了自动拉起；用 8897 端口做单实例锁，重复启动直接退出。托盘也活在这个进程里（它是唯一常驻的东西） |
+| `tray.py` | **托盘实现**（纯 ctypes，零第三方依赖）：状态图标（绿/黄/红）、左键面板（地址+二维码+收件箱/重启/退出+自启开关+最近接收）、右键菜单（打开日志/检查更新）。约 1300 行，注释里记着所有 Win32 坑 |
 | `start.vbs` | **手动启动入口**（双击无窗口）：自动在 `%LOCALAPPDATA%\Programs\Python`、`Program Files`、`C:\Python*` 里找最新的 `pythonw.exe`（找不到再退回 PATH），然后拉起 watchdog.py。文件保持纯 ASCII + CRLF 是刻意的——WSH 按 GBK 读 .vbs，混入中文会编译报错 |
 | `install.bat` | **安装入口**（双击）：调 install.ps1。支持 `install.bat -DryRun`（只看不动）和 `-Lang en/zh`（强制界面语言） |
 | `install.ps1` | **安装的实际逻辑**：建数据目录（收件箱/文本/发给我）、写 config、放行防火墙 TCP 8899、配开机自启、首次启动服务 |
@@ -44,4 +45,7 @@
   （errors=replace），`watchdog.py` 拉起子进程时也加了 `PYTHONIOENCODING=utf-8` 双保险——
   新加 print 含特殊字符也不会崩，但别删这两处
 - `.vbs` 必须纯 ASCII + CRLF，原因见上表 start.vbs 行
+- **`netstat` 的输出在中文 Windows 是 GBK**。用 `subprocess.run(..., text=True)` 会按 UTF-8
+  解码并抛 `UnicodeDecodeError`，结果被 except 吞掉 → 「重启服务」静默失效。
+  `watchdog.pids_on_port()` 用 `raw.decode("mbcs")` 就是为了这个
 - `config.json` 读取用 `utf-8-sig`（兼容 BOM），保存保持 UTF-8 即可
