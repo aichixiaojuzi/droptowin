@@ -1348,8 +1348,9 @@ def render_setup_page(ip: str, port: int) -> str:
             "这里就会出现添加按钮。</p>"
         )
 
+    # 页面顶部原来还有一块「地址 + 二维码」，跟方式一卡片里的地址重复，已去掉。
+    # 二维码还在：电脑端托盘面板里有，工具提示里也是 /setup 地址。
     page = SETUP_PAGE.replace("{{SHORTCUTS}}", block)
-    page = page.replace("{{QR}}", qr_svg(f"http://{ip}:{port}/setup"))
     return page.replace("{{IP}}", ip).replace("{{PORT}}", str(port))
 
 
@@ -1939,17 +1940,6 @@ SETUP_PAGE = r"""<!DOCTYPE html>
     background:#e8f7ee;color:#1a9c50;font-size:26px;line-height:46px}
   h1{font-size:21px;margin:14px 0 6px}
   .sub{color:var(--sub);font-size:14px;margin:0}
-  .readybox{display:flex;align-items:center;gap:14px;margin:18px auto 0;
-    max-width:410px;padding:14px 16px;border:1px solid var(--line);border-radius:14px;
-    background:var(--card);text-align:left}
-  .readyleft{flex:1;min-width:0}
-  .readylabel{font-size:12px;color:var(--sub);margin-bottom:6px}
-  .readyaddr{font:600 12.5px/1.45 ui-monospace,Menlo,monospace;color:var(--brand);
-    overflow-wrap:anywhere;margin-bottom:8px}
-  .readyqr{flex-shrink:0;text-align:center}
-  .readyqr svg{width:104px;height:104px;display:block;border-radius:6px;background:#fff}
-  .qrcap{font-size:11px;color:var(--sub);margin-top:4px}
-  .ghost.tiny{padding:6px 10px;font-size:12.5px;border-radius:8px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:16px;
     padding:20px;margin-bottom:14px;width:100%;max-width:100%;overflow:hidden}
   .sec{font-size:12.5px;color:var(--sub);margin:0 0 12px;letter-spacing:.4px}
@@ -2077,16 +2067,6 @@ SETUP_PAGE = r"""<!DOCTYPE html>
     <span class="dot">&#10003;</span>
     <h1 data-i18n="h1">电脑端已就绪</h1>
     <p class="sub" data-i18n="sub">手机连上同一个 Wi-Fi 后有两种传法<br>方式一打开就能用，方式二设置一次更顺手</p>
-    <div class="readybox">
-      <div class="readyleft">
-        <div class="readylabel" data-i18n="readylabel">手机访问这个地址</div>
-        <div class="readyaddr" id="setaddr">http://{{IP}}:{{PORT}}/setup</div>
-        <button class="ghost tiny" onclick="doCopy('setaddr')" data-i18n="copyaddr2">复制地址</button>
-      </div>
-      <div class="readyqr" id="readyqr">{{QR}}
-        <div class="qrcap" data-i18n="qrcap">扫码打开</div>
-      </div>
-    </div>
   </div>
 
   <div class="card">
@@ -2158,9 +2138,6 @@ SETUP_PAGE = r"""<!DOCTYPE html>
 <div id="L-en" hidden>
   <div data-k="h1">The PC side is ready</div>
   <div data-k="sub">Once your phone is on the same Wi-Fi, you can pick either way<br>Way 1 works right now &middot; Way 2 needs a one-time setup</div>
-  <div data-k="readylabel">Open this on your phone</div>
-  <div data-k="copyaddr2">Copy address</div>
-  <div data-k="qrcap">Scan to open</div>
   <div data-k="tag1">Way 1</div>
   <div data-k="tag1hint">No setup needed</div>
   <div data-k="t1">Transfer in the browser</div>
