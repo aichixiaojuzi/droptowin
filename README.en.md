@@ -183,6 +183,21 @@ Restart the service after editing `shortcuts` — config is read once at startup
 
 ---
 
+## Uninstall
+
+Double-click `_tools\uninstall.bat`. It stops the service (watchdog included), removes the
+auto-start entry, removes the firewall rule, then asks whether to delete
+`收件箱 / 文本 / 发给我` and `config.json` too (**kept by default**).
+
+Or from a terminal:
+
+```
+python _tools\droptowin.py --uninstall            # for real
+python _tools\droptowin.py --uninstall --dry-run  # just print what it would do
+```
+
+Packaged build: `DropToWin.exe --uninstall`, or still double-click `uninstall.bat`.
+
 ## Troubleshooting
 
 **The phone cannot open the page**

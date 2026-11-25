@@ -26,3 +26,9 @@ __pycache__/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Nuitka 打包中间产物
+_build/
+*.build/
+*.dist/
+*.onefile-build/

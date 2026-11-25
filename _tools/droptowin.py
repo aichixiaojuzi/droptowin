@@ -676,11 +676,14 @@ class _Disp:
 
 
 
+_com_local = threading.local()
+
+
 def _shell():
-    """拿 Shell.Application；当前线程没初始化过 COM 就先初始化。"""
-    if not getattr(_shell, "_ready", False):
-        _ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
-        _shell._ready = True
+    """拿 Shell.Application。COM 是「每个线程各自初始化」的，所以用 thread-local 记。"""
+    if not getattr(_com_local, "ready", False):
+        ctypes.windll.ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+        _com_local.ready = True
     clsid = _GUID(0x13709620, 0xC279, 0x11CE,
                   (ctypes.c_ubyte * 8)(0xA4, 0x9E, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00))
     iid = _GUID(0x00020400, 0, 0,
@@ -691,14 +694,40 @@ def _shell():
     return _Disp(ptr)
 
 
+def _norm_path(p: str) -> str:
+    p = (p or "").replace("/", "\\")
+    if p.startswith("\\\\?\\"):
+        p = p[4:]
+    return os.path.normcase(os.path.normpath(p)).rstrip("\\")
+
+
+def _window_folder(w, doc) -> str:
+    """取窗口当前所在的文件夹。优先 Folder.Self.Path，取不到再退回 LocationURL。"""
+    try:
+        path = doc.get("Folder").get("Self").get("Path")
+        if path:
+            return path
+    except Exception:
+        pass
+    try:
+        url = w.get("LocationURL")
+        if url and url.lower().startswith("file:///"):
+            return urllib.parse.unquote(url[8:])
+    except Exception:
+        pass
+    return ""
+
+
 def _find_window_for(folder: str):
-    """找已经打开这个文件夹的资源管理器窗口，返回 (hwnd, document) 或 None。"""
-    want = os.path.normcase(os.path.abspath(folder)).rstrip("\\")
+    """找已经打开这个文件夹的资源管理器窗口，返回 (hwnd, document, window) 或 None。"""
+    want = _norm_path(folder)
     app = _shell()
+    wins = None
     try:
         wins = app.get("Windows")
         count = wins.get("Count") or 0
         for i in range(count):
+            w = doc = None
             try:
                 w = wins.call("Item", i)
                 hwnd = w.get("HWND")
@@ -707,15 +736,22 @@ def _find_window_for(folder: str):
                 doc = w.get("Document")
                 if doc is None:
                     continue
-                path = doc.get("Folder").get("Self").get("Path")
-                if path and os.path.normcase(path).rstrip("\\") == want:
-                    return hwnd, doc, w
+                got = _window_folder(w, doc)
+                if got and _norm_path(got) == want:
+                    return hwnd, doc, w  # 交给调用方释放
+                doc.release()
+                w.release()
             except Exception:
                 continue
         return None
     finally:
+        if wins is not None:
+            try:
+                wins.release()
+            except Exception:
+                pass
         try:
-            wins.release()
+            app.release()
         except Exception:
             pass
 
@@ -748,6 +784,26 @@ def _activate(hwnd: int):
 _USER32 = ctypes.windll.user32
 
 _reveal_state = {"time": 0.0, "folder": ""}
+_reveal_lock = threading.Lock()
+
+
+def _select_in(hwnd: int, doc, win, name: str):
+    """在已经打开的窗口里选中文件，并把窗口提到前台。"""
+    try:
+        item = doc.get("Folder").call("ParseName", name)
+        if item is not None:
+            doc.call("SelectItem", item, 1 | 4 | 8)  # 选中 + 取消其它选中 + 滚到可见
+            item.release()
+            file_log(f"    .. 选中 {name}")
+        else:
+            file_log(f"    .. 窗口里还看不到 {name}，只把窗口提上来")
+        _activate(hwnd)
+    finally:
+        for obj in (doc, win):
+            try:
+                obj.release()
+            except Exception:
+                pass
 
 
 def _reveal(path: str):
@@ -758,41 +814,43 @@ def _reveal(path: str):
     folder = os.path.dirname(path)
     name = os.path.basename(path)
 
-    # 先试复用已经打开的窗口
-    hit = None
-    try:
-        hit = _find_window_for(folder)
-    except Exception as exc:  # COM 失败就退回开新窗，绝不让提醒本身报错
-        file_log(f"    .. 查找已开窗口失败（{exc}），改用新窗口")
-
-    if hit:
-        hwnd, doc, win = hit
+    # 三张图几乎同时到时会起多个线程，串行化之后后面的才能看到前面刚开的窗口
+    with _reveal_lock:
+        hit = None
         try:
-            item = doc.get("Folder").call("ParseName", name)
-            if item is not None:
-                doc.call("SelectItem", item, 1 | 4 | 8)  # 选中 + 取消其它选中 + 滚到可见
-                item.release()
-                file_log(f"    .. 已开窗口内选中 {name}")
-            _activate(hwnd)
-            doc.release()
-            win.release()
-            return
+            hit = _find_window_for(folder)
         except Exception as exc:
-            file_log(f"    .. 窗口内选中失败（{exc}），改用新窗口")
+            file_log(f"    .. 查找已开窗口失败（{exc}）")
+        if hit:
+            _select_in(hit[0], hit[1], hit[2], name)
+            return
 
-    now = time.time()
-    if _reveal_state["folder"] == folder and (now - _reveal_state["time"]) < 1.5:
-        file_log("    .. 跳过开窗（本批已开过）")
-        return
-    _reveal_state.update({"time": now, "folder": folder})
-    file_log(f"    .. 开窗定位 {name}")
-    try:
-        subprocess.Popen(
-            f'explorer /select,"{path}"',
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except Exception:
-        pass
+        now = time.time()
+        if _reveal_state["folder"] == folder and (now - _reveal_state["time"]) < 2.0:
+            file_log("    .. 跳过开窗（刚为同一个文件夹开过）")
+            return
+        _reveal_state.update({"time": now, "folder": folder})
+        file_log(f"    .. 开窗定位 {name}")
+        try:
+            subprocess.Popen(
+                f'explorer /select,"{path}"',
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except Exception as exc:
+            file_log(f"    .. 打开资源管理器失败（{exc}）")
+            return
+
+        # explorer 从启动到窗口出现在 Shell 里通常 200-800ms，等出来再选中并提到前台
+        for _ in range(16):
+            time.sleep(0.25)
+            try:
+                hit = _find_window_for(folder)
+            except Exception:
+                hit = None
+            if hit:
+                _select_in(hit[0], hit[1], hit[2], name)
+                return
+        file_log("    .. 等不到新窗口（可能被杀软拦了）")
 
 
 # 提醒的合并窗口。调小 = 通知更及时，但批量传输时会连弹几条；
@@ -1815,6 +1873,8 @@ SETUP_PAGE = r"""<!DOCTYPE html>
   .hl{font-style:normal;color:#1a4fd6;background:#eef3ff;padding:1px 5px;
     border-radius:4px;font-weight:500}
   .hintline .shico{width:15px;height:15px;vertical-align:-2px;margin:0 2px}
+  .hintsub{display:inline-block;margin-left:6px;font-size:11.5px;color:var(--sub);
+    opacity:.85;background:rgba(120,130,150,.1);padding:1px 6px;border-radius:5px}
   .tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.6px;
     padding:3px 9px;border-radius:6px;background:#e8efff;color:#2f6bff;
     margin-bottom:9px}
@@ -1884,8 +1944,10 @@ SETUP_PAGE = r"""<!DOCTYPE html>
       <button class="primary" onclick="location.href='/'"><span data-i18n="open">打开网页</span></button>
       <button class="ghost" onclick="doCopy('addr')"><span data-i18n="copyaddr">复制地址</span></button>
     </div>
-    <p class="hintline"><span data-i18n="w1a">点上面蓝色<span class="hl">打开网页</span>，在 Safari 浏览器里点底部这个</span><svg class="shico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 9.6 H6.7 A1.7 1.7 0 0 0 5 11.3 V18.9 A1.7 1.7 0 0 0 6.7 20.6 H17.3 A1.7 1.7 0 0 0 19 18.9 V11.3 A1.7 1.7 0 0 0 17.3 9.6 H14.5" fill="none" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round"/><path d="M12 3.2 V14.6" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round"/><path d="M8.7 6.4 L12 3.1 L15.3 6.4" fill="none" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="w1b">共享按钮</span></p>
-    <p class="hintline" data-i18n="w1c">选<span class="hl">添加到主屏幕</span>，以后像个 App 一样用</p>
+    <p class="hintline"><span data-i18n="w1a">① 用<b>相机</b>扫码，或在浏览器里输入上面的地址</span></p>
+    <p class="hintline"><span data-i18n="w1w">② 用<b>微信</b>扫的？先点右上角 <b>…</b> → <b>在浏览器打开</b></span><span class="hintsub" data-i18n="w1ws">微信里加不了主屏幕</span></p>
+    <p class="hintline"><span data-i18n="w1b">③ 在 Safari 里点底部这个</span><svg class="shico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 9.6 H6.7 A1.7 1.7 0 0 0 5 11.3 V18.9 A1.7 1.7 0 0 0 6.7 20.6 H17.3 A1.7 1.7 0 0 0 19 18.9 V11.3 A1.7 1.7 0 0 0 17.3 9.6 H14.5" fill="none" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round"/><path d="M12 3.2 V14.6" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round"/><path d="M8.7 6.4 L12 3.1 L15.3 6.4" fill="none" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></p>
+    <p class="hintline" data-i18n="w1c">④ 选<span class="hl">添加到主屏幕</span>，以后像个 App 一样用</p>
   </div>
 
   <div class="card">
@@ -1942,9 +2004,11 @@ SETUP_PAGE = r"""<!DOCTYPE html>
   <div data-k="d1">Open a web page and you are set &mdash; nothing to install. Handy for a quick file or for checking the PC clipboard.</div>
   <div data-k="open">Open page</div>
   <div data-k="copyaddr">Copy address</div>
-  <div data-k="w1a">Tap the blue <span class="hl">Open page</span> above, then in Safari tap this</div>
-  <div data-k="w1b">share button</div>
-  <div data-k="w1c">Choose <span class="hl">Add to Home Screen</span> and it works like an app</div>
+  <div data-k="w1a">① Scan it with the <b>Camera</b> app, or type the address above</div>
+  <div data-k="w1w">② Scanned in <b>WeChat</b>? Tap <b>…</b> top-right &rarr; <b>Open in Browser</b></div>
+  <div data-k="w1ws">WeChat cannot add to the home screen</div>
+  <div data-k="w1b">③ In Safari, tap this</div>
+  <div data-k="w1c">④ Choose <span class="hl">Add to Home Screen</span> and it works like an app</div>
   <div data-k="tag2">Way 2</div>
   <div data-k="tag2hint">Advanced &middot; set up once, smoother after</div>
   <div data-k="t2">Shortcuts</div>
@@ -2558,6 +2622,127 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+# ---------------------------------------------------------------- 卸载
+def _run(cmd, timeout=25):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="mbcs",
+                           errors="replace", timeout=timeout,
+                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def _pids_on_port(port: int) -> list:
+    """谁在监听这个端口。用 netstat 而不是 WMI，免得依赖被精简掉的组件。"""
+    code, out = _run(["netstat", "-ano", "-p", "TCP"])
+    pids = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].endswith(f":{port}"):
+            if parts[4].isdigit():
+                pids.add(int(parts[4]))
+    return list(pids)
+
+
+def _pids_running(*needles: str) -> list:
+    """命令行里带这些关键字的进程（用来找 watchdog）。"""
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -or "
+          "$_.Name -like 'DropToWin*' } | Select-Object -ExpandProperty ProcessId")
+    code, out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=30)
+    if code != 0:
+        return []
+    pids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.isdigit():
+            continue
+        pid = int(line)
+        code2, info = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"],
+                           timeout=15)
+        cmdline = (info or "").lower()
+        if any(n.lower() in cmdline for n in needles):
+            pids.append(pid)
+    return pids
+
+
+def do_uninstall(dry: bool = False) -> int:
+    """卸载：停服务 → 删自启 → 撤防火墙 → 可选删数据。dry=True 只打印不动作。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    tag = "[试运行] " if dry else ""
+    print(f"{tag}数据目录: {BASE_DIR}")
+
+    # 1. 先删自启，否则杀了进程 watchdog 会自己爬回来
+    startup = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup")
+    vbs = os.path.join(startup, "DropToWin.vbs")
+    if os.path.exists(vbs):
+        print(f"{tag}删除开机自启: {vbs}")
+        if not dry:
+            try:
+                os.remove(vbs)
+            except Exception as exc:
+                print(f"    删除失败: {exc}")
+    else:
+        print(f"{tag}没有开机自启脚本，跳过")
+
+    # 2. 停进程：先 watchdog（按命令行匹配），再占着端口那个
+    victims = set(_pids_running(here, "watchdog.py", "droptowin.py"))
+    victims.update(_pids_on_port(PORT))
+    victims.discard(os.getpid())
+    if victims:
+        for pid in sorted(victims):
+            print(f"{tag}结束进程 PID {pid}")
+            if not dry:
+                _run(["taskkill", "/PID", str(pid), "/F", "/T"])
+    else:
+        print(f"{tag}没找到正在运行的进程")
+
+    # 3. 撤防火墙规则
+    for name in ("DropToWin-8899", "iPhoneBridge-8899"):
+        print(f"{tag}删除防火墙规则 {name}")
+        if not dry:
+            _run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={name}"])
+
+    # 4. 数据怎么处理
+    dirs = [d for d in ("收件箱", "文本", "发给我") if os.path.isdir(os.path.join(BASE_DIR, d))]
+    cfg = os.path.join(here, "config.json")
+    if dirs or os.path.exists(cfg):
+        print()
+        print(f"程序目录还留着这些：{', '.join(dirs)}" + ("、config.json" if os.path.exists(cfg) else ""))
+        answer = ""
+        if not dry:
+            try:
+                answer = input("  要一并删除吗？里面的文件删了就找不回来 [y/N]: ").strip().lower()
+            except EOFError:
+                answer = ""
+        if answer == "y":
+            import shutil
+            for d in dirs:
+                target = os.path.join(BASE_DIR, d)
+                print(f"  删除 {target}")
+                try:
+                    shutil.rmtree(target)
+                except Exception as exc:
+                    print(f"    失败: {exc}")
+            if os.path.exists(cfg):
+                try:
+                    os.remove(cfg)
+                    print("  删除 config.json")
+                except Exception as exc:
+                    print(f"    失败: {exc}")
+        else:
+            print("  已保留数据，想彻底清掉可以直接删掉整个文件夹")
+
+    print()
+    print("=" * 46)
+    print("  卸载完成" if not dry else "  试运行结束，什么都没改")
+    print("=" * 46)
+    if not dry:
+        print(f"  现在可以删除整个文件夹: {os.path.dirname(here)}")
+    return 0
+
+
 def main():
     _load_sync_state()
 
@@ -2589,5 +2774,28 @@ if __name__ == "__main__":
     # 给安装脚本用：python droptowin.py --qr "http://<ip>:8899/setup"
     if len(sys.argv) >= 3 and sys.argv[1] == "--qr":
         qr_print(sys.argv[2])
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--uninstall":
+        sys.exit(do_uninstall(dry="--dry-run" in sys.argv))
+    # 排查「窗口复用不生效」用：列出资源管理器窗口和它们所在的文件夹
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--check-windows":
+        folder = sys.argv[2]
+        print("目标文件夹:", _norm_path(folder))
+        try:
+            app = _shell()
+            wins = app.get("Windows")
+            total = wins.get("Count") or 0
+            print("资源管理器窗口数:", total)
+            for i in range(total):
+                try:
+                    w = wins.call("Item", i)
+                    doc = w.get("Document")
+                    got = _window_folder(w, doc) if doc else ""
+                    print(f"  [{i}] hwnd={w.get('HWND')} 路径={got!r} 归一化={_norm_path(got)!r}")
+                except Exception as exc:
+                    print(f"  [{i}] 读取失败: {exc}")
+            hit = _find_window_for(folder)
+            print("是否命中:", "是" if hit else "否")
+        except Exception as exc:
+            print("COM 不可用:", exc)
     else:
         main()

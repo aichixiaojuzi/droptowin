@@ -193,11 +193,26 @@ iPhone\
    ├─ install.ps1          安装的实际逻辑（防火墙 / 自启 / 配置）
    ├─ start.vbs            手动启动（无窗口）
    ├─ allow-firewall.bat   单独放行防火墙（备用）
+   ├─ uninstall.bat        卸载入口（双击）
    ├─ config.example.json  参考用，复制成 config.json 再改
    └─ config.json          本机配置（不进仓库）
 ```
 
 ---
+
+## 卸载
+
+双击 `_tools\uninstall.bat`，会依次：停掉服务（守护进程一起）→ 删开机自启 → 撤销防火墙规则 →
+问你要不要连 `收件箱 / 文本 / 发给我` 和 `config.json` 一起删（**默认保留**，删了找不回来）。
+
+命令行也行：
+
+```
+python _tools\droptowin.py --uninstall            # 真删
+python _tools\droptowin.py --uninstall --dry-run  # 只打印会做什么，不动手
+```
+
+exe 版同理：`DropToWin.exe --uninstall`，或者还是双击 `uninstall.bat`（它会自动找同目录的 exe）。
 
 ## 排错
 

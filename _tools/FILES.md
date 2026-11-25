@@ -11,7 +11,8 @@
 | `start.vbs` | **手动启动入口**（双击无窗口）：自动在 `%LOCALAPPDATA%\Programs\Python`、`Program Files`、`C:\Python*` 里找最新的 `pythonw.exe`（找不到再退回 PATH），然后拉起 watchdog.py。文件保持纯 ASCII + CRLF 是刻意的——WSH 按 GBK 读 .vbs，混入中文会编译报错 |
 | `install.bat` | **安装入口**（双击）：调 install.ps1。支持 `install.bat -DryRun`（只看不动）和 `-Lang en/zh`（强制界面语言） |
 | `install.ps1` | **安装的实际逻辑**：建数据目录（收件箱/文本/发给我）、写 config、放行防火墙 TCP 8899、配开机自启、首次启动服务 |
-| `allow-firewall.bat` | **单独放行防火墙 TCP 8899**（备用）。正常安装时已自动做，只有防火墙规则丢了才需要手动跑 |
+| `allow-firewall.bat` | 单独放行防火墙（安装脚本失败时的备用）|
+| `uninstall.bat` | **卸载入口**（双击，自动请求管理员权限）：停服务 → 删自启 → 撤防火墙 → 问你要不要删数据 |
 
 ## 配置（2 个）
 
