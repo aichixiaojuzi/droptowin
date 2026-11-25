@@ -2103,8 +2103,9 @@ SETUP_PAGE = r"""<!DOCTYPE html>
     </div>
     <p class="hintline"><span data-i18n="w1a">① 用<b>相机</b>扫码，或在浏览器里输入上面的地址</span></p>
     <p class="hintline"><span data-i18n="w1w">② 用<b>微信</b>扫的？先点右上角 <b>…</b> → <b>在浏览器打开</b></span><span class="hintsub" data-i18n="w1ws">微信里加不了主屏幕</span></p>
-    <p class="hintline"><span data-i18n="w1b">③ 在 Safari 里点底部这个</span><svg class="shico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 9.6 H6.7 A1.7 1.7 0 0 0 5 11.3 V18.9 A1.7 1.7 0 0 0 6.7 20.6 H17.3 A1.7 1.7 0 0 0 19 18.9 V11.3 A1.7 1.7 0 0 0 17.3 9.6 H14.5" fill="none" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round"/><path d="M12 3.2 V14.6" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round"/><path d="M8.7 6.4 L12 3.1 L15.3 6.4" fill="none" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></p>
-    <p class="hintline" data-i18n="w1c">④ 选<span class="hl">添加到主屏幕</span>，以后像个 App 一样用</p>
+    <p class="hintline"><span data-i18n="w1open">③ 点上面的<b>打开网页</b>，进到传文件页面</span></p>
+    <p class="hintline"><span data-i18n="w1b">④ 在 Safari 里点底部这个</span><svg class="shico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 9.6 H6.7 A1.7 1.7 0 0 0 5 11.3 V18.9 A1.7 1.7 0 0 0 6.7 20.6 H17.3 A1.7 1.7 0 0 0 19 18.9 V11.3 A1.7 1.7 0 0 0 17.3 9.6 H14.5" fill="none" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round"/><path d="M12 3.2 V14.6" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round"/><path d="M8.7 6.4 L12 3.1 L15.3 6.4" fill="none" stroke="#0a84ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></p>
+    <p class="hintline" data-i18n="w1c">⑤ 选<span class="hl">添加到主屏幕</span>，以后像个 App 一样用</p>
   </div>
 
   <div class="card">
@@ -2169,8 +2170,9 @@ SETUP_PAGE = r"""<!DOCTYPE html>
   <div data-k="w1a">① Scan it with the <b>Camera</b> app, or type the address above</div>
   <div data-k="w1w">② Scanned in <b>WeChat</b>? Tap <b>…</b> top-right &rarr; <b>Open in Browser</b></div>
   <div data-k="w1ws">WeChat cannot add to the home screen</div>
-  <div data-k="w1b">③ In Safari, tap this</div>
-  <div data-k="w1c">④ Choose <span class="hl">Add to Home Screen</span> and it works like an app</div>
+  <div data-k="w1open">③ Tap <b>Open page</b> above to get to the transfer page</div>
+  <div data-k="w1b">④ In Safari, tap this</div>
+  <div data-k="w1c">⑤ Choose <span class="hl">Add to Home Screen</span> and it works like an app</div>
   <div data-k="tag2">Way 2</div>
   <div data-k="tag2hint">Advanced &middot; set up once, smoother after</div>
   <div data-k="t2">Shortcuts</div>
