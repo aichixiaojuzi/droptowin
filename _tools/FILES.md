@@ -12,6 +12,8 @@
 | `install.bat` | **安装入口**（双击）：调 install.ps1。支持 `install.bat -DryRun`（只看不动）和 `-Lang en/zh`（强制界面语言） |
 | `install.ps1` | **安装的实际逻辑**：建数据目录（收件箱/文本/发给我）、写 config、放行防火墙 TCP 8899、配开机自启、首次启动服务 |
 | `allow-firewall.bat` | 单独放行防火墙（安装脚本失败时的备用）|
+| `enable-autostart.bat` | 免安装 exe 版用：在启动文件夹建快捷方式（可选） |
+| `disable-autostart.bat` | 免安装 exe 版用：删掉上面那个快捷方式 |
 | `uninstall.bat` | **卸载入口**（双击，自动请求管理员权限）：停服务 → 删自启 → 撤防火墙 → 问你要不要删数据 |
 
 ## 配置（2 个）

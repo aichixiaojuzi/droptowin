@@ -32,3 +32,6 @@ _build/
 *.build/
 *.dist/
 *.onefile-build/
+
+# Nuitka 失败时的崩溃报告
+nuitka-crash-report.xml

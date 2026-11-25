@@ -58,13 +58,35 @@ except Exception:
 PORT = 8899
 # 打包成 exe 后 __file__ 指向临时解压目录，要用 sys.executable 才拿得到真实位置。
 # Nuitka 走 __compiled__、PyInstaller 走 sys.frozen，两个都认。
-if getattr(sys, "frozen", False) or "__compiled__" in globals():
-    HERE = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    HERE = os.path.dirname(os.path.abspath(__file__))
+_COMPILED = bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
+
+
+def _app_dir() -> str:
+    """打包后要拿「用户双击的那个 exe 所在目录」。
+
+    onefile 模式下 sys.executable 指向临时解压目录（Temp\\onefile_xxx），
+    拿它当程序目录会把收件箱、日志全丢进临时文件夹，重启就没了。
+    """
+    if not _COMPILED:
+        return os.path.dirname(os.path.abspath(__file__))
+    for env_key in ("NUITKA_ONEFILE_BINARY", "NUITKA_ONEFILE_TEMP_BINARY"):
+        cand = os.environ.get(env_key)
+        if cand and os.path.isfile(cand):
+            return os.path.dirname(os.path.abspath(cand))
+    arg0 = sys.argv[0]
+    if arg0 and arg0.lower().endswith(".exe") and os.path.isfile(arg0):
+        return os.path.dirname(os.path.abspath(arg0))
+    return os.path.dirname(os.path.abspath(sys.executable))
+
+
+HERE = _app_dir()
 # 数据目录 = 程序目录(_tools)的上一级。整个项目文件夹拷到任何位置都能直接跑，
 # 不用改代码。想自定义位置，就在同级放一个 config.json：{"base_dir": "D:\\xxx"}
-BASE_DIR = os.path.dirname(HERE)
+# 单个 exe 独立运行时没有 _tools 这一层，数据就放在 exe 旁边，别扔到盘的根目录去。
+if _COMPILED and os.path.basename(HERE).lower() != "_tools":
+    BASE_DIR = HERE
+else:
+    BASE_DIR = os.path.dirname(HERE)
 
 CFG = {}
 
@@ -2669,7 +2691,7 @@ def _pids_running(*needles: str) -> list:
 
 def do_uninstall(dry: bool = False) -> int:
     """卸载：停服务 → 删自启 → 撤防火墙 → 可选删数据。dry=True 只打印不动作。"""
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = HERE  # 打包后 __file__ 指向临时解压目录，得用 _app_dir() 算出来的
     tag = "[试运行] " if dry else ""
     print(f"{tag}数据目录: {BASE_DIR}")
 
@@ -2687,7 +2709,8 @@ def do_uninstall(dry: bool = False) -> int:
         print(f"{tag}没有开机自启脚本，跳过")
 
     # 2. 停进程：先 watchdog（按命令行匹配），再占着端口那个
-    victims = set(_pids_running(here, "watchdog.py", "droptowin.py"))
+    #    只认命令行里带本安装目录的进程，免得把别的副本一起杀了
+    victims = set(_pids_running(here))
     victims.update(_pids_on_port(PORT))
     victims.discard(os.getpid())
     if victims:
@@ -2739,7 +2762,8 @@ def do_uninstall(dry: bool = False) -> int:
     print("  卸载完成" if not dry else "  试运行结束，什么都没改")
     print("=" * 46)
     if not dry:
-        print(f"  现在可以删除整个文件夹: {os.path.dirname(here)}")
+        root = os.path.dirname(HERE) if os.path.basename(HERE).lower() == "_tools" else HERE
+        print(f"  现在可以删除整个文件夹: {root}")
     return 0
 
 

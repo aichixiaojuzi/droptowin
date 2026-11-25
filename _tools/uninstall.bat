@@ -38,6 +38,9 @@ exit /b
 rem ============================================================
 
 :run
+rem Remove the opt-in autostart shortcut if the user created one.
+if exist "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk" del /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk"
+
 rem Packaged build: the exe carries everything, no Python needed.
 if exist "%~dp0DropToWin.exe" (
     "%~dp0DropToWin.exe" --uninstall
