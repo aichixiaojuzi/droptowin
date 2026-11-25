@@ -1358,6 +1358,41 @@ def render_setup_page(ip: str, port: int) -> str:
     return page.replace("{{IP}}", ip).replace("{{PORT}}", str(port))
 
 
+_FAVICON = None
+
+
+def favicon_bytes() -> bytes:
+    """站点图标，和托盘图标同一个样子（蓝底 + 状态点）。
+
+    用途是给 Edge 的 app 模式窗口当任务栏图标 —— 不加这个的话，向导窗口
+    在任务栏上是 Edge 的图标，跟托盘里那个蓝色小方块对不上。
+    """
+    global _FAVICON
+    if _FAVICON is not None:
+        return _FAVICON
+    try:
+        import io
+
+        from PIL import Image, ImageDraw
+        S = 256
+        img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([0, 0, S - 1, S - 1], radius=int(S * 0.23),
+                            fill=(29, 78, 216, 255))
+        c = int(S * 0.32)
+        d.ellipse([S // 2 - c // 2, S // 2 - c // 2,
+                   S // 2 + c // 2, S // 2 + c // 2], fill=(192, 221, 151, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="ICO",
+                 sizes=[(16, 16), (24, 24), (32, 32), (48, 48),
+                        (64, 64), (128, 128), (256, 256)])
+        _FAVICON = buf.getvalue()
+    except Exception as exc:
+        print(f"  生成站点图标失败: {exc}")
+        _FAVICON = b""
+    return _FAVICON
+
+
 def render_wizard_page(ip: str, port: int) -> str:
     """首次运行向导。三个二维码：配置页、互传页、以及示意图里那个小面板的。"""
     page = WIZARD_PAGE.replace(
@@ -1453,6 +1488,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="theme-color" content="#f6f7f9">
 <title>随手传 · DropToWin</title>
+<link rel="icon" href="/favicon.ico">
 <style>
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   [hidden]{display:none !important}
@@ -1986,6 +2022,7 @@ SETUP_PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>安装完成 · 随手传</title>
+<link rel="icon" href="/favicon.ico">
 <style>
   :root{--bg:#f6f7f9;--card:#fff;--line:#e6e8ec;--txt:#1a1c20;--sub:#777d87;--brand:#2f6bff}
   *{box-sizing:border-box;min-width:0;max-width:100%}
@@ -2465,6 +2502,7 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>第一次使用 · 随手传</title>
+<link rel="icon" href="/favicon.ico">
 <style>
   :root{--bg:#f6f7f9;--card:#fff;--line:#e6e8ec;--txt:#1a1c20;--sub:#777d87;
     --brand:#2f6bff;--ok:#1a9c50;--warn:#b4761a;--bad:#c0392b}
@@ -2665,7 +2703,7 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
           <button class="copybtn" id="copyAddr" data-k="copy">复制地址</button>
         </div>
       </div>
-      <div class="note" data-k="s2n">用 iPhone 自带的「相机」扫，别用微信扫 —— 微信里打开跳来跳去，配快捷指令会很别扭。</div>
+      <div class="note" data-k="s2n">用 iPhone 自带的「相机」扫码，或者在 Safari 里打开这个地址。微信扫码也能配快捷指令，只是加不了主屏幕图标。</div>
     </section>
 
     <section class="step" data-step="3" hidden>
@@ -2739,7 +2777,7 @@ var T = {
     s1n:"Your phone and PC must be on the same Wi-Fi. Office and hotel networks often isolate devices — tethering to your phone's hotspot also works.",
     s2t:"Scan this with your phone", s2s:"One-time step, only needed to set up the Shortcuts (Way 2)",
     s2lbl:"Setup page", copy:"Copy address",
-    s2n:"Use the iPhone Camera app, not WeChat — WeChat's in-app browser makes the shortcut setup painful.",
+    s2n:"Scan it with the iPhone Camera app, or open the address in Safari. WeChat can set up the shortcuts too — it just cannot add the page to your Home Screen.",
     s3t:"Meet the icon in your tray", s3s:"The service stays in the background; this little icon is its door",
     s3l:"Left click", s3lv:" opens the panel: address, QR, inbox, restart, quit",
     s3r:"Right click", s3rv:" more: wizard, log, check for updates, quit",
@@ -2904,6 +2942,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/welcome":
             self._send(200, render_wizard_page(lan_ip(), PORT),
                        "text/html; charset=utf-8")
+            return
+        if path == "/favicon.ico":
+            data = favicon_bytes()
+            if not data:
+                self._send(404, "no icon")
+            else:
+                self._send(200, data, "image/x-icon")
             return
         if path == "/api/health":
             self._json({
@@ -3431,8 +3476,8 @@ def _open_wizard(ip: str = "", port: int = 0):
     """新手向导。窗口高一点，四步内容一屏放得下。"""
     ip = ip or lan_ip()
     port = port or PORT
-    # 560×660：四步里最高的一步内容约 580px，留 30px 余量，不占满屏幕
-    return _open_window(f"http://{ip}:{port}/welcome", "560,660")
+    # 560×640：四步里最高的一步内容 579px，加标题栏刚好，不占满屏幕
+    return _open_window(f"http://{ip}:{port}/welcome", "560,640")
 
 
 # ---------------------------------------------------------------- 托盘宿主
