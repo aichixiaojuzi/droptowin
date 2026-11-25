@@ -2052,6 +2052,17 @@ SETUP_PAGE = r"""<!DOCTYPE html>
   .celebrate h3{font-size:17.5px;font-weight:600;margin:0 0 7px;color:#242b39}
   .celebrate p{font-size:13.5px;color:#6b7484;margin:0;line-height:1.6}
   .guide .shico{vertical-align:-3px;margin:0 3px}
+  /* 上滑提示：与主页用的是同一份规则，改这里记得同步改主页那份。
+     文字颜色取 #8a8f98 而不是 var(--sub) —— 主页 --sub 就是它，
+     配置页的 --sub 略深(#777d87)，用变量会让两处看起来不一样。 */
+  .scrollhint{position:fixed;left:0;right:0;bottom:0;z-index:60;pointer-events:none;
+    padding:26px 0 14px;text-align:center;font-size:12px;color:#8a8f98;
+    background:linear-gradient(to top,var(--bg) 42%,rgba(0,0,0,0));
+    opacity:0;transition:opacity .35s;-webkit-user-select:none;user-select:none}
+  .scrollhint.show{opacity:1}
+  .scrollhint span{display:inline-block;padding:5px 14px;border-radius:99px;
+    background:var(--card);border:1px solid var(--line);
+    box-shadow:0 4px 14px rgba(18,32,64,.12),0 1px 3px rgba(18,32,64,.08)}
 </style>
 </head>
 <body>
@@ -2141,6 +2152,8 @@ SETUP_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="scrollhint" id="scrollHint"><span data-i18n="scrollHint">上滑查看更多</span></div>
+
 <div id="L-en" hidden>
   <div data-k="h1">The PC side is ready</div>
   <div data-k="sub">Once your phone is on the same Wi-Fi, you can pick either way<br>Way 1 works right now &middot; Way 2 needs a one-time setup</div>
@@ -2184,6 +2197,7 @@ SETUP_PAGE = r"""<!DOCTYPE html>
   <div data-k="tip"><b>The two ways are independent &mdash; use either or both.</b> If the phone cannot open the page, make sure it is on the same Wi-Fi, then check the service on the PC (double-click <code>_tools\start.vbs</code>).</div>
   <div data-k="cdone">All done</div>
   <div data-k="cdonep">Try sending a file or photo</div>
+  <div data-k="scrollHint">Swipe up for more</div>
 </div>
 
 <script>
@@ -2366,6 +2380,22 @@ if (__cb) __cb.addEventListener('click', fireConfetti);
 document.addEventListener('touchstart', function(){}, {passive:true});
 collectI18n();
 applyLang(detectLang(), false);
+
+/* 上滑提示：逻辑与主页完全一致 —— 下面还有 80px 以上没滚到、且停在顶部时才出现 */
+function updateScrollHint(){
+  var el = document.getElementById("scrollHint");
+  if (!el) return;
+  var doc = document.documentElement;
+  var more = doc.scrollHeight - window.innerHeight;
+  var y = window.pageYOffset || doc.scrollTop || 0;
+  if (more > 80 && y < 40) el.classList.add("show");
+  else el.classList.remove("show");
+}
+window.addEventListener("scroll", updateScrollHint, {passive:true});
+window.addEventListener("resize", updateScrollHint);
+/* 首屏元素（二维码 SVG、卡片）是逐步排完版的，滚高会变，所以多测两次 */
+setTimeout(updateScrollHint, 500);
+setTimeout(updateScrollHint, 1600);
 </script>
 </body>
 </html>
