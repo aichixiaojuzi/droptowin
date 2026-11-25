@@ -3539,13 +3539,16 @@ def main():
 
     httpd = _bind_server()
 
-    # 托盘。挂在后台线程里跑消息循环，主线程继续 serve_forever。
-    # 托盘起不来不影响传文件，只影响那个图标。
-    try:
-        import tray
-        threading.Thread(target=tray.run, args=(_TrayHost(),), daemon=True).start()
-    except Exception as exc:
-        print(f"  托盘不可用: {exc}")
+    # 托盘。
+    # 只有 exe 版才在这里起：exe 是单进程，没有 watchdog，它自己就是那个常驻的东西。
+    # 脚本版的常驻进程是 watchdog.py，托盘归它管 —— 两边都起的话任务栏会冒出
+    # 两个图标，用户不知道点哪个。
+    if _COMPILED:
+        try:
+            import tray
+            threading.Thread(target=tray.run, args=(_TrayHost(),), daemon=True).start()
+        except Exception as exc:
+            print(f"  托盘不可用: {exc}")
 
     # 首次运行直接弹向导：新装的人不知道接下来干什么，得有人领着走一遍。
     # 看过一次就写标记，之后开机自启不再打扰；想重看走托盘里的「?」。
