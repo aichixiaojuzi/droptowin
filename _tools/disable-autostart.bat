@@ -1,7 +1,9 @@
 @echo off
 setlocal
-chcp 936 >nul 2>&1
+title DropToWin - disable auto-start
 set "LNK=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk"
+
+rem NOTE: keep this file pure ASCII (plus CRLF).
 
 if exist "%LNK%" (
     del /q "%LNK%"

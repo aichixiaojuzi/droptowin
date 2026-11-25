@@ -2,7 +2,7 @@
 
 > 在 iPhone 和 Windows 之间传文件、照片、剪贴板文字。全程走局域网，不经过任何云服务，没有账号，不装手机 App。
 
-[English](README.en.md) · [配置示例](_tools/config.example.json) · v1.0.1
+[English](README.en.md) · [配置示例](_tools/config.example.json) · v1.0.2
 
 | 手机网页：打开就能收发 | 电脑上复制的文件，手机上直接下载 |
 |---|---|

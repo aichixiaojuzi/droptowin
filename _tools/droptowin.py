@@ -14,7 +14,7 @@
 没装也能跑，只是对应功能自动关闭。Ctrl+C 停止。
 """
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 import base64
 import ctypes
@@ -745,6 +745,7 @@ def _find_window_for(folder: str):
     want = _norm_path(folder)
     app = _shell()
     wins = None
+    seen = []
     try:
         wins = app.get("Windows")
         count = wins.get("Count") or 0
@@ -759,12 +760,16 @@ def _find_window_for(folder: str):
                 if doc is None:
                     continue
                 got = _window_folder(w, doc)
+                seen.append(got or "?")
                 if got and _norm_path(got) == want:
                     return hwnd, doc, w  # 交给调用方释放
                 doc.release()
                 w.release()
-            except Exception:
+            except Exception as exc:
+                seen.append(f"读取失败:{exc}")
                 continue
+        # 没命中时把看到的窗口路径写进日志，方便现场排查到底差在哪
+        file_log(f"    .. 窗口 {count} 个，路径：{' | '.join(seen) if seen else '无'}")
         return None
     finally:
         if wins is not None:
@@ -779,80 +784,144 @@ def _find_window_for(folder: str):
 
 
 def _activate(hwnd: int):
-    """把窗口提到前台；实在提不动就让任务栏图标闪，提示用户去看。"""
+    """把窗口提到前台。
+
+    后台进程直接 SetForegroundWindow 会被 Windows 的前台锁挡掉（只闪任务栏），
+    得先 AttachThreadInput 挂到当前前台线程上再抢，这是唯一稳定的做法。
+    """
     try:
-        if _USER32.IsIconic(hwnd):
-            _USER32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        _USER32.BringWindowToTop(hwnd)
-        ok = _USER32.SetForegroundWindow(hwnd)
-        if not ok:
-            # 后台进程没资格抢前台，SwitchToThisWindow 是少数能绕过去的老 API
-            try:
-                _USER32.SwitchToThisWindow(ctypes.c_void_p(hwnd), True)
-            except Exception:
-                pass
-            ok = _USER32.GetForegroundWindow() == hwnd
-        if not ok:
+        h = ctypes.c_void_p(hwnd)
+        if _USER32.IsIconic(h):
+            _USER32.ShowWindow(h, 9)  # SW_RESTORE
+        _USER32.BringWindowToTop(h)
+        if _USER32.SetForegroundWindow(h) and _USER32.GetForegroundWindow() == h:
+            return
+        fg = _USER32.GetForegroundWindow()
+        tid_fg = _USER32.GetWindowThreadProcessId(fg, None) if fg else 0
+        tid_me = _KERNEL32.GetCurrentThreadId()
+        if tid_fg and tid_fg != tid_me:
+            _USER32.AttachThreadInput(tid_me, tid_fg, True)
+            _USER32.BringWindowToTop(h)
+            _USER32.SetForegroundWindow(h)
+            _USER32.AttachThreadInput(tid_me, tid_fg, False)
+        if _USER32.GetForegroundWindow() != h:
+            _USER32.SwitchToThisWindow(h, True)
+        if _USER32.GetForegroundWindow() != h:
             class FLASHWINFO(ctypes.Structure):
                 _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p),
                             ("dwFlags", ctypes.c_uint), ("uCount", ctypes.c_uint),
                             ("dwTimeout", ctypes.c_uint)]
-            fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x2 | 0xC, 0, 0)  # ALL|TIMERNOFG
+            fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x2 | 0xC, 0, 0)
             _USER32.FlashWindowEx(ctypes.byref(fi))
     except Exception:
         pass
 
 
 _USER32 = ctypes.windll.user32
+_KERNEL32 = ctypes.windll.kernel32
 
-_reveal_state = {"time": 0.0, "folder": ""}
+# 64 位下句柄是 8 字节，不声明 argtypes 会被截断，SetForegroundWindow 静默失败
+_USER32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+_USER32.SetForegroundWindow.restype = ctypes.c_bool
+_USER32.GetForegroundWindow.restype = ctypes.c_void_p
+_USER32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+_USER32.BringWindowToTop.restype = ctypes.c_bool
+_USER32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_USER32.ShowWindow.restype = ctypes.c_bool
+_USER32.IsWindow.argtypes = [ctypes.c_void_p]
+_USER32.IsWindow.restype = ctypes.c_bool
+_USER32.IsIconic.argtypes = [ctypes.c_void_p]
+_USER32.IsIconic.restype = ctypes.c_bool
+_USER32.SwitchToThisWindow.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+_USER32.SwitchToThisWindow.restype = None
+_USER32.AttachThreadInput.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_bool]
+_USER32.AttachThreadInput.restype = ctypes.c_bool
+_USER32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_USER32.GetWindowThreadProcessId.restype = ctypes.c_uint
+_KERNEL32.GetCurrentThreadId.restype = ctypes.c_uint
+
 _reveal_lock = threading.Lock()
 
 
-def _select_in(hwnd: int, doc, win, name: str):
-    """在已经打开的窗口里选中文件，并把窗口提到前台。"""
+def _find_by_title(folder_name: str) -> int:
+    """COM 拿不到窗口时的退路：按标题找资源管理器窗口（标题一般就是文件夹名）。
+
+    只能前置、选不中文件，但至少不会因为「查不到」而多开一个窗口。
+    """
+    hits = []
+    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def cb(hwnd, _):
+        cls = ctypes.create_unicode_buffer(64)
+        _USER32.GetClassNameW(hwnd, cls, 64)
+        if cls.value == "CabinetWClass":
+            buf = ctypes.create_unicode_buffer(512)
+            _USER32.GetWindowTextW(hwnd, buf, 512)
+            if folder_name and folder_name in buf.value:
+                hits.append(hwnd)
+        return True
+
     try:
-        item = doc.get("Folder").call("ParseName", name)
-        if item is not None:
-            doc.call("SelectItem", item, 1 | 4 | 8)  # 选中 + 取消其它选中 + 滚到可见
-            item.release()
-            file_log(f"    .. 选中 {name}")
-        else:
-            file_log(f"    .. 窗口里还看不到 {name}，只把窗口提上来")
-        _activate(hwnd)
-    finally:
-        for obj in (doc, win):
-            try:
-                obj.release()
-            except Exception:
-                pass
+        _USER32.EnumWindows(EnumProc(cb), 0)
+    except Exception:
+        return 0
+    return hits[0] if hits else 0
+
+
+def _select_in(hwnd: int, doc, win, name: str):
+    """在已经打开的窗口里选中文件，并把窗口提到前台。
+
+    文件刚落盘时资源管理器视图可能还没刷新，ParseName 会返回空，所以重试几次。
+    """
+    picked = False
+    for attempt in range(4):
+        try:
+            item = doc.get("Folder").call("ParseName", name)
+            if item is not None:
+                doc.call("SelectItem", item, 1 | 4 | 8)  # 选中 + 取消其它选中 + 滚到可见
+                item.release()
+                picked = True
+                break
+        except Exception as exc:
+            file_log(f"    .. 选中第 {attempt + 1} 次失败：{exc}")
+        time.sleep(0.25)
+    _activate(hwnd)
+    file_log(f"    .. {'选中 ' + name if picked else '视图还没刷新出 ' + name + '，只前置窗口'}")
+    for obj in (doc, win):
+        try:
+            obj.release()
+        except Exception:
+            pass
 
 
 def _reveal(path: str):
-    """让用户看到新文件：收件箱没开就开一个窗口，已经开着就选中它并提到前台。"""
+    """让用户看到新文件：收件箱没开就开一个，已经开着就选中新文件并提到前台。"""
     if not os.path.exists(path):
         return
     path = os.path.abspath(path)
     folder = os.path.dirname(path)
     name = os.path.basename(path)
 
-    # 三张图几乎同时到时会起多个线程，串行化之后后面的才能看到前面刚开的窗口
+    # 并发上传会起多个线程，串行化之后后面的才能看到前面刚开的窗口
     with _reveal_lock:
         hit = None
         try:
             hit = _find_window_for(folder)
         except Exception as exc:
-            file_log(f"    .. 查找已开窗口失败（{exc}）")
+            file_log(f"    .. 查窗口异常：{exc}")
+
         if hit:
             _select_in(hit[0], hit[1], hit[2], name)
             return
 
-        now = time.time()
-        if _reveal_state["folder"] == folder and (now - _reveal_state["time"]) < 2.0:
-            file_log("    .. 跳过开窗（刚为同一个文件夹开过）")
+        # COM 没匹配上，再按标题找一次；找到就前置，绝不再开新窗
+        hwnd = _find_by_title(os.path.basename(folder))
+        if hwnd:
+            file_log("    .. COM 未匹配，按标题找到窗口，只前置")
+            _activate(hwnd)
             return
-        _reveal_state.update({"time": now, "folder": folder})
-        file_log(f"    .. 开窗定位 {name}")
+
+        file_log(f"    .. 没有已开窗口，新开并定位 {name}")
         try:
             subprocess.Popen(
                 f'explorer /select,"{path}"',
@@ -862,8 +931,8 @@ def _reveal(path: str):
             file_log(f"    .. 打开资源管理器失败（{exc}）")
             return
 
-        # explorer 从启动到窗口出现在 Shell 里通常 200-800ms，等出来再选中并提到前台
-        for _ in range(16):
+        # explorer 从启动到窗口可枚举通常 200-800ms，等它出来再选中并提到前台
+        for _ in range(20):
             time.sleep(0.25)
             try:
                 hit = _find_window_for(folder)
@@ -875,8 +944,8 @@ def _reveal(path: str):
         file_log("    .. 等不到新窗口（可能被杀软拦了）")
 
 
-# 提醒的合并窗口。调小 = 通知更及时，但批量传输时会连弹几条；
-# 窗口只靠下面的"同文件夹 10 秒内只开一次"保证不重复。
+# 批量传输的合并窗口：1.2 秒内到齐的文件只处理最后一个，避免逐张开窗。
+# 注意这里只管「同一批」，不管「开不开新窗口」——那是 _reveal 里按窗口存在与否决定的。
 ALERT_QUIET = 1.2
 
 
@@ -1166,6 +1235,33 @@ def _qr_penalty(m) -> int:
     return score
 
 
+def qr_svg(text: str, scale: int = 4, quiet: int = 3) -> str:
+    """二维码 SVG（页面用）。扫出来就是 text 这个地址。"""
+    m = _qr_matrix(text)
+    if not m:
+        return ""
+    n = len(m)
+    span = n + quiet * 2
+    path = []
+    for y in range(n):
+        x = 0
+        while x < n:
+            if not m[y][x]:
+                x += 1
+                continue
+            start = x
+            while x < n and m[y][x]:
+                x += 1
+            path.append(f"M{start + quiet} {y + quiet}h{x - start}v1h{start - x}z")
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {span} {span}" '
+        f'width="{span * scale}" height="{span * scale}" shape-rendering="crispEdges" '
+        f'role="img" aria-label="QR">'
+        f'<rect width="{span}" height="{span}" fill="#fff"/>'
+        f'<path d="{"".join(path)}" fill="#000"/></svg>'
+    )
+
+
 def qr_text(text: str) -> str:
     """把二维码画成「半块字符」，一行字符顶两行像素，控制台里不会拉得太长。"""
     m = _qr_matrix(text)
@@ -1253,6 +1349,7 @@ def render_setup_page(ip: str, port: int) -> str:
         )
 
     page = SETUP_PAGE.replace("{{SHORTCUTS}}", block)
+    page = page.replace("{{QR}}", qr_svg(f"http://{ip}:{port}/setup"))
     return page.replace("{{IP}}", ip).replace("{{PORT}}", str(port))
 
 
@@ -1505,6 +1602,12 @@ var T = {
 };
 
 var LANG = "zh";
+
+// 手机自己就在这个页面上，再给二维码没意义
+if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+  var qbox = document.getElementById("readyqr");
+  if (qbox) qbox.style.display = "none";
+}
 
 function t(k){
   var o = T[k];
@@ -1836,6 +1939,17 @@ SETUP_PAGE = r"""<!DOCTYPE html>
     background:#e8f7ee;color:#1a9c50;font-size:26px;line-height:46px}
   h1{font-size:21px;margin:14px 0 6px}
   .sub{color:var(--sub);font-size:14px;margin:0}
+  .readybox{display:flex;align-items:center;gap:14px;margin:18px auto 0;
+    max-width:410px;padding:14px 16px;border:1px solid var(--line);border-radius:14px;
+    background:var(--card);text-align:left}
+  .readyleft{flex:1;min-width:0}
+  .readylabel{font-size:12px;color:var(--sub);margin-bottom:6px}
+  .readyaddr{font:600 12.5px/1.45 ui-monospace,Menlo,monospace;color:var(--brand);
+    overflow-wrap:anywhere;margin-bottom:8px}
+  .readyqr{flex-shrink:0;text-align:center}
+  .readyqr svg{width:104px;height:104px;display:block;border-radius:6px;background:#fff}
+  .qrcap{font-size:11px;color:var(--sub);margin-top:4px}
+  .ghost.tiny{padding:6px 10px;font-size:12.5px;border-radius:8px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:16px;
     padding:20px;margin-bottom:14px;width:100%;max-width:100%;overflow:hidden}
   .sec{font-size:12.5px;color:var(--sub);margin:0 0 12px;letter-spacing:.4px}
@@ -1952,6 +2066,16 @@ SETUP_PAGE = r"""<!DOCTYPE html>
     <span class="dot">&#10003;</span>
     <h1 data-i18n="h1">电脑端已就绪</h1>
     <p class="sub" data-i18n="sub">手机连上同一个 Wi-Fi 后有两种传法<br>方式一打开就能用，方式二设置一次更顺手</p>
+    <div class="readybox">
+      <div class="readyleft">
+        <div class="readylabel" data-i18n="readylabel">手机访问这个地址</div>
+        <div class="readyaddr" id="setaddr">http://{{IP}}:{{PORT}}/setup</div>
+        <button class="ghost tiny" onclick="doCopy('setaddr')" data-i18n="copyaddr2">复制地址</button>
+      </div>
+      <div class="readyqr" id="readyqr">{{QR}}
+        <div class="qrcap" data-i18n="qrcap">扫码打开</div>
+      </div>
+    </div>
   </div>
 
   <div class="card">
@@ -2020,6 +2144,9 @@ SETUP_PAGE = r"""<!DOCTYPE html>
 <div id="L-en" hidden>
   <div data-k="h1">The PC side is ready</div>
   <div data-k="sub">Once your phone is on the same Wi-Fi, you can pick either way<br>Way 1 works right now &middot; Way 2 needs a one-time setup</div>
+  <div data-k="readylabel">Open this on your phone</div>
+  <div data-k="copyaddr2">Copy address</div>
+  <div data-k="qrcap">Scan to open</div>
   <div data-k="tag1">Way 1</div>
   <div data-k="tag1hint">No setup needed</div>
   <div data-k="t1">Transfer in the browser</div>
@@ -2767,14 +2894,41 @@ def do_uninstall(dry: bool = False) -> int:
     return 0
 
 
+def _open_setup(ip: str, port: int):
+    """把配置页弹出来。优先用 Edge 的 app 模式（没有地址栏，像个弹窗）。"""
+    url = f"http://{ip}:{port}/setup"
+    for exe in (
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES", ""), r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES", ""), r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), r"Google\Chrome\Application\chrome.exe"),
+    ):
+        if exe and os.path.isfile(exe):
+            try:
+                subprocess.Popen(
+                    [exe, f"--app={url}", "--window-size=560,900"],
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                return True
+            except Exception:
+                continue
+    try:
+        os.startfile(url)  # 没有 Edge/Chrome 就交给默认浏览器
+        return True
+    except Exception as exc:
+        print(f"  打开配置页失败：{exc}，请手动访问 {url}")
+        return False
+
+
 def main():
     _load_sync_state()
 
     ip = lan_ip()
+    quiet = "--quiet" in sys.argv
     print("=" * 52)
     print(f"  iPhone ⇄ PC 互传服务 v{VERSION} 已启动")
     print("=" * 52)
-    print(f"  手机浏览器打开:  http://{ip}:{PORT}")
+    print(f"  手机浏览器打开:  http://{ip}:{PORT}/setup")
     print(f"  共享目录:        {BASE_DIR}")
     print(f"  收件箱:          {INBOX_DIR}")
     # 装没装可选依赖，看这一行就知道；没装也不用管，其他功能都正常
@@ -2789,6 +2943,10 @@ def main():
     print("=" * 52)
     try:
         with Server(("0.0.0.0", PORT), Handler) as httpd:
+            # 双击 exe 的人多半不知道接下来干什么，直接把配置页弹出来；
+            # 开机自启（快捷方式带 --quiet）不弹，免得每次开机都跳窗口。
+            if not quiet and _COMPILED:
+                threading.Timer(0.8, lambda: _open_setup(ip, PORT)).start()
             httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止。")

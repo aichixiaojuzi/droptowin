@@ -2,7 +2,7 @@
 
 > Send files, photos and clipboard text between an iPhone and a Windows PC over your local network. No cloud, no account, no app to install on the phone.
 
-[中文](README.md) · [Config example](_tools/config.example.json) · v1.0.1
+[中文](README.md) · [Config example](_tools/config.example.json) · v1.0.2
 
 | Phone web page: open and go | Files copied on the PC, downloadable on the phone |
 |---|---|
