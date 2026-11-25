@@ -14,7 +14,7 @@
 没装也能跑，只是对应功能自动关闭。Ctrl+C 停止。
 """
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 import base64
 import ctypes
@@ -531,20 +531,261 @@ _alert_lock = threading.Lock()
 _alert_state = {"count": 0, "last": "", "stamp": 0.0}
 
 
+# ---------------------------------------------------------------- 资源管理器窗口
+# 目的：收件箱窗口已经开着的时候别再开一个新的，直接把它提到前台并选中新文件。
+# 只用 ctypes 走 COM（Shell.Application），不引入 pywin32。
+
+class _VARIANT_U(ctypes.Union):
+    _fields_ = [
+        ("llVal", ctypes.c_longlong),
+        ("lVal", ctypes.c_long),
+        ("boolVal", ctypes.c_short),
+        ("bstrVal", ctypes.c_void_p),
+        ("pdispVal", ctypes.c_void_p),
+        ("ptr", ctypes.c_void_p),
+        ("dblVal", ctypes.c_double),
+        ("_pad", ctypes.c_byte * 16),  # VARIANT 的联合体是 16 字节，漏了这行整个结构会短 8 字节
+    ]
+
+
+class _VARIANT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [
+        ("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort),
+        ("r2", ctypes.c_ushort), ("r3", ctypes.c_ushort),
+        ("u", _VARIANT_U),
+    ]
+
+
+class _DISPPARAMS(ctypes.Structure):
+    _fields_ = [
+        ("rgvarg", ctypes.POINTER(_VARIANT)),
+        ("rgdispidNamedArgs", ctypes.POINTER(ctypes.c_long)),
+        ("cArgs", ctypes.c_uint),
+        ("cNamedArgs", ctypes.c_uint),
+    ]
+
+
+VT_EMPTY, VT_I4, VT_BSTR, VT_DISPATCH, VT_BOOL = 0, 3, 8, 9, 11
+DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT = 1, 2, 4
+DISPID_PROPERTYPUT = -3
+
+_ole32 = ctypes.oledll.ole32      # 这里的函数返回 HRESULT，用 oledll 能自动抛错
+_oleaut32 = ctypes.windll.oleaut32  # BSTR 函数返回的是指针，不能用 oledll（它按 HRESULT 解释会溢出）
+_oleaut32.SysAllocString.restype = ctypes.c_void_p
+_oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+_oleaut32.SysFreeString.restype = None
+_oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("d1", ctypes.c_uint), ("d2", ctypes.c_ushort),
+                ("d3", ctypes.c_ushort), ("d4", ctypes.c_ubyte * 8)]
+
+
+_GUID_NULL = _GUID(0, 0, 0, (ctypes.c_ubyte * 8)())  # riid 必须给 IID_NULL，传 NULL 会崩
+
+
+class _Disp:
+    """够用就好的 IDispatch 外壳：取属性、调方法、设属性。"""
+
+    def __init__(self, ptr):
+        self.ptr = ptr if isinstance(ptr, ctypes.c_void_p) else ctypes.c_void_p(ptr)
+        vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        self._get_ids = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p),
+            ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_long))(vtbl[5])
+        self._invoke = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_uint,
+            ctypes.c_ushort, ctypes.POINTER(_DISPPARAMS), ctypes.POINTER(_VARIANT),
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint))(vtbl[6])
+        self._release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+
+    def _dispid(self, name: str) -> int:
+        did = ctypes.c_long()
+        names = (ctypes.c_wchar_p * 1)(name)
+        self._get_ids(self.ptr, ctypes.byref(_GUID_NULL), names, 1, 0, ctypes.byref(did))
+        return did.value
+
+    def _call(self, name: str, args: tuple, flags: int):
+        n = len(args)
+        arr = (_VARIANT * max(n, 1))()
+        bstrs = []
+        for i, a in enumerate(reversed(args)):  # COM 的参数是倒序放的
+            v = arr[i]
+            if isinstance(a, _Disp):
+                v.vt, v.pdispVal = VT_DISPATCH, a.ptr
+            elif isinstance(a, bool):
+                v.vt, v.boolVal = VT_BOOL, -1 if a else 0
+            elif isinstance(a, int):
+                v.vt, v.lVal = VT_I4, a
+            else:
+                p = _oleaut32.SysAllocString(str(a))
+                bstrs.append(p)
+                v.vt, v.bstrVal = VT_BSTR, p
+        params = _DISPPARAMS(arr, None, n, 0)
+        if flags == DISPATCH_PROPERTYPUT:
+            named = (ctypes.c_long * 1)(DISPID_PROPERTYPUT)
+            params.rgdispidNamedArgs = named
+            params.cNamedArgs = 1
+        dispid = self._dispid(name)
+
+        def invoke(mode):
+            out = _VARIANT()
+            self._invoke(self.ptr, dispid, ctypes.byref(_GUID_NULL), 0, mode,
+                         ctypes.byref(params), ctypes.byref(out), None, None)
+            return out
+
+        try:
+            res = invoke(flags)
+            # Shell 对象里有些成员（比如 Windows）只能按方法调，属性取会返回空
+            if res.vt == VT_EMPTY and flags == DISPATCH_PROPERTYGET:
+                res = invoke(DISPATCH_METHOD)
+        finally:
+            for p in bstrs:
+                _oleaut32.SysFreeString(p)
+        if res.vt == VT_DISPATCH and res.pdispVal:
+            return _Disp(res.pdispVal)
+        if res.vt == VT_I4:
+            return res.lVal
+        if res.vt == 20:  # VT_I8，x64 上 HWND 可能走这个
+            return res.llVal
+        if res.vt == VT_BOOL:
+            return res.boolVal != 0
+        if res.vt == VT_BSTR and res.bstrVal:
+            s = ctypes.wstring_at(res.bstrVal)
+            _oleaut32.SysFreeString(res.bstrVal)
+            return s
+        return None
+
+    def get(self, name):
+        return self._call(name, (), DISPATCH_PROPERTYGET)
+
+    def put(self, name, value):
+        return self._call(name, (value,), DISPATCH_PROPERTYPUT)
+
+    def call(self, name, *args):
+        return self._call(name, args, DISPATCH_METHOD)
+
+    def release(self):
+        try:
+            self._release(self.ptr)
+        except Exception:
+            pass
+        self.ptr = None
+
+
+
+def _shell():
+    """拿 Shell.Application；当前线程没初始化过 COM 就先初始化。"""
+    if not getattr(_shell, "_ready", False):
+        _ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+        _shell._ready = True
+    clsid = _GUID(0x13709620, 0xC279, 0x11CE,
+                  (ctypes.c_ubyte * 8)(0xA4, 0x9E, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00))
+    iid = _GUID(0x00020400, 0, 0,
+                (ctypes.c_ubyte * 8)(0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46))
+    ptr = ctypes.c_void_p()
+    _ole32.CoCreateInstance(ctypes.byref(clsid), None, 5, ctypes.byref(iid),
+                            ctypes.byref(ptr))  # CLSCTX_INPROC_SERVER | LOCAL_SERVER
+    return _Disp(ptr)
+
+
+def _find_window_for(folder: str):
+    """找已经打开这个文件夹的资源管理器窗口，返回 (hwnd, document) 或 None。"""
+    want = os.path.normcase(os.path.abspath(folder)).rstrip("\\")
+    app = _shell()
+    try:
+        wins = app.get("Windows")
+        count = wins.get("Count") or 0
+        for i in range(count):
+            try:
+                w = wins.call("Item", i)
+                hwnd = w.get("HWND")
+                if not hwnd or not _USER32.IsWindow(hwnd):
+                    continue
+                doc = w.get("Document")
+                if doc is None:
+                    continue
+                path = doc.get("Folder").get("Self").get("Path")
+                if path and os.path.normcase(path).rstrip("\\") == want:
+                    return hwnd, doc, w
+            except Exception:
+                continue
+        return None
+    finally:
+        try:
+            wins.release()
+        except Exception:
+            pass
+
+
+def _activate(hwnd: int):
+    """把窗口提到前台；实在提不动就让任务栏图标闪，提示用户去看。"""
+    try:
+        if _USER32.IsIconic(hwnd):
+            _USER32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        _USER32.BringWindowToTop(hwnd)
+        ok = _USER32.SetForegroundWindow(hwnd)
+        if not ok:
+            # 后台进程没资格抢前台，SwitchToThisWindow 是少数能绕过去的老 API
+            try:
+                _USER32.SwitchToThisWindow(ctypes.c_void_p(hwnd), True)
+            except Exception:
+                pass
+            ok = _USER32.GetForegroundWindow() == hwnd
+        if not ok:
+            class FLASHWINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p),
+                            ("dwFlags", ctypes.c_uint), ("uCount", ctypes.c_uint),
+                            ("dwTimeout", ctypes.c_uint)]
+            fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x2 | 0xC, 0, 0)  # ALL|TIMERNOFG
+            _USER32.FlashWindowEx(ctypes.byref(fi))
+    except Exception:
+        pass
+
+
+_USER32 = ctypes.windll.user32
+
 _reveal_state = {"time": 0.0, "folder": ""}
 
 
 def _reveal(path: str):
-    """在资源管理器里打开并选中该文件。同一文件夹 10 秒内只开一次窗口。"""
+    """让用户看到新文件：收件箱没开就开一个窗口，已经开着就选中它并提到前台。"""
     if not os.path.exists(path):
         return
-    folder = os.path.dirname(os.path.abspath(path))
+    path = os.path.abspath(path)
+    folder = os.path.dirname(path)
+    name = os.path.basename(path)
+
+    # 先试复用已经打开的窗口
+    hit = None
+    try:
+        hit = _find_window_for(folder)
+    except Exception as exc:  # COM 失败就退回开新窗，绝不让提醒本身报错
+        file_log(f"    .. 查找已开窗口失败（{exc}），改用新窗口")
+
+    if hit:
+        hwnd, doc, win = hit
+        try:
+            item = doc.get("Folder").call("ParseName", name)
+            if item is not None:
+                doc.call("SelectItem", item, 1 | 4 | 8)  # 选中 + 取消其它选中 + 滚到可见
+                item.release()
+                file_log(f"    .. 已开窗口内选中 {name}")
+            _activate(hwnd)
+            doc.release()
+            win.release()
+            return
+        except Exception as exc:
+            file_log(f"    .. 窗口内选中失败（{exc}），改用新窗口")
+
     now = time.time()
-    if _reveal_state["folder"] == folder and (now - _reveal_state["time"]) < 10:
+    if _reveal_state["folder"] == folder and (now - _reveal_state["time"]) < 1.5:
         file_log("    .. 跳过开窗（本批已开过）")
         return
     _reveal_state.update({"time": now, "folder": folder})
-    file_log(f"    .. 开窗定位 {os.path.basename(path)}")
+    file_log(f"    .. 开窗定位 {name}")
     try:
         subprocess.Popen(
             f'explorer /select,"{path}"',
@@ -589,6 +830,308 @@ def _fire_alert():
     # 到达反馈就是弹一个资源管理器窗口并选中文件；不弹系统通知。
     if CFG.get("open_folder", True):
         _reveal(last)
+
+
+# ---------------------------------------------------------------- 二维码
+# 只干一件事：把 http://<IP>:<PORT> 画成二维码，手机上扫一下就打开。
+# 纯标准库实现（byte 模式、纠错等级 M、版本 1-6，够放局域网地址），
+# 输出 SVG，不装 Pillow 也能用。
+
+_QR_BLOCKS = {  # 版本: (块数, 每块数据码字, 每块纠错码字)，纠错等级固定 M
+    1: (1, 16, 10),
+    2: (1, 28, 16),
+    3: (1, 44, 26),
+    4: (2, 32, 18),
+    5: (2, 43, 24),
+    6: (4, 27, 16),
+}
+_QR_ALIGN = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34]}
+
+
+def _gf_tables():
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    return exp, log
+
+
+_GF_EXP, _GF_LOG = _gf_tables()
+
+
+def _rs_ec(data: list, ec_len: int) -> list:
+    """Reed-Solomon 纠错码字：把 data 当成多项式系数，取 mod 生成多项式后的余式。"""
+    gen = [1]
+    for i in range(ec_len):
+        nxt = [0] * (len(gen) + 1)
+        for j, coef in enumerate(gen):
+            nxt[j] ^= coef
+            if coef:
+                nxt[j + 1] ^= _GF_EXP[(_GF_LOG[coef] + i) % 255]
+        gen = nxt
+    rem = list(data) + [0] * ec_len
+    for i in range(len(data)):
+        coef = rem[i]
+        if coef:
+            lc = _GF_LOG[coef]
+            for j in range(1, len(gen)):
+                if gen[j]:
+                    rem[i + j] ^= _GF_EXP[(lc + _GF_LOG[gen[j]]) % 255]
+    return rem[len(data):]
+
+
+def _qr_bits(text: str):
+    """返回 (版本, 交错后的码字位列表)。"""
+    data = text.encode("utf-8")
+    ver = None
+    for v in range(1, 7):
+        blocks, dcw, _ = _QR_BLOCKS[v]
+        if 4 + 8 + 8 * len(data) <= blocks * dcw * 8:
+            ver = v
+            break
+    if ver is None:
+        return None, None
+    blocks, dcw, ecw = _QR_BLOCKS[ver]
+    total = blocks * dcw
+
+    bits = [0, 1, 0, 0]  # byte 模式
+    for i in range(7, -1, -1):
+        bits.append((len(data) >> i) & 1)
+    for b in data:
+        for i in range(7, -1, -1):
+            bits.append((b >> i) & 1)
+    bits += [0] * min(4, total * 8 - len(bits))
+    while len(bits) % 8:
+        bits.append(0)
+    codewords = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pads = (0xEC, 0x11)
+    k = 0
+    while len(codewords) < total:
+        codewords.append(pads[k % 2])
+        k += 1
+
+    groups = [codewords[i * dcw:(i + 1) * dcw] for i in range(blocks)]
+    ecs = [_rs_ec(g, ecw) for g in groups]
+    out = []
+    for i in range(dcw):
+        for g in groups:
+            out.append(g[i])
+    for i in range(ecw):
+        for e in ecs:
+            out.append(e[i])
+
+    stream = []
+    for cw in out:
+        for i in range(7, -1, -1):
+            stream.append((cw >> i) & 1)
+    return ver, stream
+
+
+def _qr_matrix(text: str, mask: int = None):
+    """生成二维码矩阵。mask 传 None 时自动挑惩罚分最低的。"""
+    ver, stream = _qr_bits(text)
+    if ver is None:
+        return None
+    size = 17 + 4 * ver
+
+    def blank():
+        return [[None] * size for _ in range(size)]
+
+    def build(mask_id: int):
+        m = blank()
+        func = [[False] * size for _ in range(size)]
+
+        def put(r, c, dark):
+            if 0 <= r < size and 0 <= c < size:
+                m[r][c] = dark
+                func[r][c] = True
+
+        for r0, c0 in ((0, 0), (0, size - 7), (size - 7, 0)):
+            for i in range(-1, 8):
+                for j in range(-1, 8):
+                    dark = (0 <= i <= 6 and 0 <= j <= 6) and (
+                        i in (0, 6) or j in (0, 6) or (2 <= i <= 4 and 2 <= j <= 4))
+                    put(r0 + i, c0 + j, dark)
+
+        for i in range(8, size - 8):
+            put(6, i, i % 2 == 0)
+            put(i, 6, i % 2 == 0)
+
+        pos = _QR_ALIGN[ver]
+        for r in pos:
+            for c in pos:
+                if (r < 8 and c < 8) or (r < 8 and c > size - 9) or (r > size - 9 and c < 8):
+                    continue
+                for i in range(-2, 3):
+                    for j in range(-2, 3):
+                        put(r + i, c + j, max(abs(i), abs(j)) != 1)
+
+        for i in range(9):  # 预留格式信息区（别踩已有的定位/时序图案）
+            for r, c in ((8, i), (i, 8)):
+                if m[r][c] is None:
+                    put(r, c, False)
+        for i in range(8):
+            put(8, size - 1 - i, False)
+            put(size - 1 - i, 8, False)
+        put(size - 8, 8, True)  # 固定黑点
+
+        idx = 0
+        col = size - 1
+        upward = True
+        while col > 0:
+            if col == 6:
+                col -= 1
+            rows = range(size - 1, -1, -1) if upward else range(size)
+            for row in rows:
+                for c in (col, col - 1):
+                    if not func[row][c]:
+                        bit = stream[idx] if idx < len(stream) else 0
+                        idx += 1
+                        if mask_bit(mask_id, row, c):
+                            bit ^= 1
+                        m[row][c] = bool(bit)
+            upward = not upward
+            col -= 2
+
+        # 格式信息（纠错 M = 00），按标准位置写入：第 8 列上半 + 第 8 行左右两段
+        fmt = mask_id
+        d = fmt << 10
+        g = 0b10100110111
+        for i in range(4, -1, -1):
+            if d & (1 << (i + 10)):
+                d ^= g << i
+        fmt = ((fmt << 10) | d) ^ 0b101010000010010
+        for i in range(15):
+            b = bool((fmt >> i) & 1)
+            if i < 6:
+                row = i
+            elif i < 8:
+                row = i + 1
+            else:
+                row = size - 15 + i
+            m[row][8] = b
+            if i < 8:
+                col = size - i - 1
+            elif i == 8:
+                col = 7
+            else:
+                col = 15 - i - 1
+            m[8][col] = b
+        return m
+
+    if mask is not None:
+        return build(mask)
+
+    best, best_score = None, None
+    for k in range(8):
+        m = build(k)
+        s = _qr_penalty(m)
+        if best_score is None or s < best_score:
+            best, best_score = m, s
+    return best
+
+
+def mask_bit(mask_id: int, r: int, c: int) -> bool:
+    if mask_id == 0:
+        return (r + c) % 2 == 0
+    if mask_id == 1:
+        return r % 2 == 0
+    if mask_id == 2:
+        return c % 3 == 0
+    if mask_id == 3:
+        return (r + c) % 3 == 0
+    if mask_id == 4:
+        return (r // 2 + c // 3) % 2 == 0
+    if mask_id == 5:
+        return (r * c) % 2 + (r * c) % 3 == 0
+    if mask_id == 6:
+        return ((r * c) % 2 + (r * c) % 3) % 2 == 0
+    return ((r + c) % 2 + (r * c) % 3) % 2 == 0
+
+
+def _qr_penalty(m) -> int:
+    """四条标准惩罚规则，只影响观感，选个不容易糊的图案。"""
+    n = len(m)
+    score = 0
+    for grid in (m, [list(col) for col in zip(*m)]):
+        for row in grid:
+            run, prev = 1, row[0]
+            for v in row[1:]:
+                if v == prev:
+                    run += 1
+                else:
+                    if run >= 5:
+                        score += run - 2
+                    run, prev = 1, v
+            if run >= 5:
+                score += run - 2
+            line = "".join("1" if v else "0" for v in row)
+            score += 40 * (line.count("10111010000") + line.count("00001011101"))
+    for r in range(n - 1):
+        for c in range(n - 1):
+            v = m[r][c]
+            if m[r][c + 1] == v and m[r + 1][c] == v and m[r + 1][c + 1] == v:
+                score += 3
+    dark = sum(row.count(True) for row in m)
+    total = n * n
+    percent = dark * 100.0 / total
+    score += int(abs(percent - 50) / 5) * 10
+    return score
+
+
+def qr_text(text: str) -> str:
+    """把二维码画成「半块字符」，一行字符顶两行像素，控制台里不会拉得太长。"""
+    m = _qr_matrix(text)
+    if not m:
+        return ""
+    n = len(m)
+    quiet = 2
+    span = n + quiet * 2
+
+    def dark(r, c):
+        rr, cc = r - quiet, c - quiet
+        return 0 <= rr < n and 0 <= cc < n and m[rr][cc]
+
+    # 0=上下都白 1=只有上黑 2=只有下黑 3=都黑
+    glyph = {0: " ", 1: "\u2580", 2: "\u2584", 3: "\u2588"}
+    lines = []
+    for r in range(0, span, 2):
+        buff = []
+        for c in range(span):
+            code = (1 if dark(r, c) else 0) | (2 if r + 1 < span and dark(r + 1, c) else 0)
+            buff.append(glyph[code])
+        lines.append("".join(buff))
+    return "\n".join(lines)
+
+
+def qr_print(text: str):
+    """往控制台写二维码。
+
+    连着真实的控制台就按控制台代码页编码（中文 Windows 是 GBK），
+    被重定向或管走时用 UTF-8，避免日志里出现乱码块。
+    """
+    art = qr_text(text)
+    if not art:
+        return
+    try:
+        if os.environ.get("DTW_QR_UTF8"):
+            enc = "utf-8"
+        elif sys.stdout.isatty():
+            cp = ctypes.windll.kernel32.GetConsoleOutputCP() or 936
+            enc = "utf-8" if cp == 65001 else f"cp{cp}"
+        else:
+            enc = "utf-8"
+        sys.stdout.buffer.write((art + "\n").encode(enc, "replace"))
+        sys.stdout.buffer.flush()
+    except Exception:
+        print(art)
 
 
 def render_setup_page(ip: str, port: int) -> str:
@@ -2043,4 +2586,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # 给安装脚本用：python droptowin.py --qr "http://<ip>:8899/setup"
+    if len(sys.argv) >= 3 and sys.argv[1] == "--qr":
+        qr_print(sys.argv[2])
+    else:
+        main()

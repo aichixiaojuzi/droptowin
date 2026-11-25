@@ -2,7 +2,7 @@
 
 > Send files, photos and clipboard text between an iPhone and a Windows PC over your local network. No cloud, no account, no app to install on the phone.
 
-[中文](README.md) · [Config example](_tools/config.example.json) · v1.0.0
+[中文](README.md) · [Config example](_tools/config.example.json) · v1.0.1
 
 | Phone web page: open and go | Files copied on the PC, downloadable on the phone |
 |---|---|
@@ -56,7 +56,12 @@ pip install pillow pillow-heif
 2. Double-click `_tools\install.bat`
 3. Pick a folder for received files (defaults to `D:\iPhone`) and let it finish
 
-The installer creates the data folders, writes `config.json`, opens firewall port 8899, sets up auto-start, starts the service, and opens a setup page showing the address to use on your phone.
+The installer creates the data folders, writes `config.json`, opens firewall port 8899, sets up auto-start, starts the service, and opens a setup page.
+
+When it finishes, the console prints the address for your phone plus a **QR code** - scan it or type the address, either works.
+
+> **Antivirus will complain. That is expected.** Huorong/360 treat "a script launching pythonw, changing firewall rules, writing a startup entry" as suspicious and will pop three or four prompts during install - click **Allow** every time. Blocking any of them breaks the service.
+> To silence it permanently, whitelist `pythonw.exe`, `_tools\droptowin.py` and `_tools\watchdog.py` in your antivirus.
 
 | | |
 |---|---|
@@ -132,7 +137,12 @@ Setup (the `/setup` page walks you through it):
 | `文本\` (Text) | Text pushed from the phone, archived as a daily md file |
 | `发给我\` (SendTo) | Drop files here to make them downloadable on the phone |
 
-When files arrive, Explorer pops up with the file selected; a batch opens only one window. Add `"open_folder": false` to `config.json` to receive files quietly.
+When files arrive:
+
+- **No inbox window open** - a new one opens with the file selected
+- **Inbox already open** - no new window: that window is brought to the front and the new file is selected (ten transfers, still one window)
+
+Add `"open_folder": false` to `config.json` to receive files quietly.
 
 ---
 
@@ -188,6 +198,10 @@ Check `_tools\access.log` for `POST /api/file` at that time:
 
 - Present → the PC got it, look in `收件箱\`
 - Absent → the phone never sent it; check the IP inside the shortcuts
+
+**"Windows Script Host / permission denied / 800A0046" after boot**
+
+Antivirus blocked the auto-start script. Since 1.0.1 it retries silently: no dialog, just an `[auto-start]` line in `_tools\watchdog.log`. Check there; to start the service immediately, double-click `_tools\start.vbs`.
 
 **Service will not start**
 
