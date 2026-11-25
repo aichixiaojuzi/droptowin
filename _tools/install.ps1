@@ -292,7 +292,8 @@ try {
 } catch { }
 if (-not $ip) { $ip = '127.0.0.1' }
 
-$setupUrl = "http://${ip}:8899/setup"
+# 安装完直接进新手向导，而不是配置页：新用户更需要有人领着走一遍
+$setupUrl = "http://${ip}:8899/welcome"
 
 Write-Host ""
 Say "==============================================" 'Green'
@@ -321,14 +322,14 @@ finally {
 }
 
 Write-Host ""
-Say (T "   那页上有可复制的 IP、快捷指令安装按钮和分步教程，照着做就行" "   That page has a copyable IP, the shortcut install buttons and step-by-step guides")
+Say (T "   那一页会带你走一遍：扫码连手机、认清右下角的托盘图标、手机上怎么传" "   That page walks you through: scanning with your phone, the tray icon, and how to send from the phone")
 Write-Host ""
 
 if (-not $DryRun) {
-    Say (T "   正在打开配置页面..." "   Opening the setup page ...") 'DarkGray'
+    Say (T "   正在打开新手向导..." "   Opening the first-run guide ...") 'DarkGray'
     $langQuery = ''
     if ($Lang -eq 'en') { $langQuery = '?lang=en' }
-    $setupUrl = "http://${ip}:8899/setup${langQuery}"
+    $setupUrl = "http://${ip}:8899/welcome${langQuery}"
     try {
         Start-Process $setupUrl -ErrorAction Stop
     }

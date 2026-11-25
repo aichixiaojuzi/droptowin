@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 
 # 中文 Windows 下 stdout/stderr 默认是 GBK，启动横幅里的 "⇄" 等字符会直接
 # UnicodeEncodeError 让服务秒崩（被 pythonw/wd 拉起时表现为"无法启动"）。
@@ -107,6 +108,9 @@ except Exception:
 INBOX_DIR = os.path.join(BASE_DIR, "收件箱")
 TEXT_DIR = os.path.join(BASE_DIR, "文本")
 SHARE_DIRS = [INBOX_DIR, TEXT_DIR, os.path.join(BASE_DIR, "发给我")]
+
+# 看过新手向导的标记。有它就不再自动弹向导，想重看走托盘的「?」。
+WELCOMED = os.path.join(BASE_DIR, ".welcomed")
 
 for d in SHARE_DIRS:
     os.makedirs(d, exist_ok=True)
@@ -1354,6 +1358,16 @@ def render_setup_page(ip: str, port: int) -> str:
     return page.replace("{{IP}}", ip).replace("{{PORT}}", str(port))
 
 
+def render_wizard_page(ip: str, port: int) -> str:
+    """首次运行向导。两个二维码：第 2 步给配置页，第 4 步给互传页。"""
+    page = WIZARD_PAGE.replace(
+        "{{WQR}}", qr_svg(f"http://{ip}:{port}/setup", scale=5, quiet=2))
+    page = page.replace(
+        "{{MQR}}", qr_svg(f"http://{ip}:{port}", scale=4, quiet=2))
+    page = page.replace("{{ADDR}}", f"http://{ip}:{port}")
+    return page.replace("{{IP}}", ip).replace("{{PORT}}", str(port))
+
+
 def lan_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1363,6 +1377,66 @@ def lan_ip() -> str:
         return ip
     except Exception:
         return "127.0.0.1"
+
+
+def lan_ips() -> list:
+    """所有可能的局域网地址。
+    开了 VPN、装了虚拟机的人往往有多张网卡，lan_ip() 可能挑错那张 ——
+    向导需要把候选都列出来，否则用户扫了码打不开会以为是软件坏了。
+    """
+    out = [lan_ip()]
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip.startswith(("127.", "169.254.")):
+                continue
+            if ip not in out:
+                out.append(ip)
+    except Exception:
+        pass
+    return out
+
+
+def firewall_allowed():
+    """8899 有没有被 Windows 防火墙放行。None = 查不出来（别乱报红）。
+
+    要认两个名字：v1.0.1 之前建的规则叫 iPhoneBridge-8899，install.ps1 换名字
+    时只在「重新安装」的情况下才会清掉旧的。只查新名字会把一大批老用户误判成
+    「没放行」，向导就红着脸让人去点修复。
+    """
+    for name in ("DropToWin-8899", "iPhoneBridge-8899"):
+        try:
+            r = subprocess.run(
+                ["netsh", "advfirewall", "firewall", "show", "rule",
+                 "name=" + name],
+                capture_output=True, timeout=8,
+                creationflags=0x08000000,
+            )
+        except Exception:
+            return None
+        if r.returncode == 0:
+            return True
+    return False
+
+
+def allow_firewall() -> bool:
+    """加一条入站放行规则。要管理员权限，所以走 UAC 提权跑 netsh。"""
+    if firewall_allowed():
+        return True
+    args = ('advfirewall firewall add rule name="DropToWin-8899" '
+            'dir=in action=allow protocol=TCP localport=%d' % PORT)
+    try:
+        # ShellExecuteW 的 runas 会弹 UAC；返回 >32 表示已启动
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "netsh", args, None, 0)
+        if int(rc) <= 32:
+            return False
+    except Exception:
+        return False
+    # 提权进程是异步的，等它落地再复查，别骗自己
+    for _ in range(12):
+        time.sleep(0.4)
+        if firewall_allowed():
+            return True
+    return False
 
 # ---------------------------------------------------------------- 页面
 
@@ -2380,6 +2454,356 @@ setTimeout(updateScrollHint, 1600);
 </html>
 """
 
+WIZARD_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第一次使用 · 随手传</title>
+<style>
+  :root{--bg:#f6f7f9;--card:#fff;--line:#e6e8ec;--txt:#1a1c20;--sub:#777d87;
+    --brand:#2f6bff;--ok:#1a9c50;--warn:#b4761a;--bad:#c0392b}
+  *{box-sizing:border-box;min-width:0;max-width:100%}
+  [hidden]{display:none !important}
+  body{margin:0;padding:22px 20px 28px;background:var(--bg);color:var(--txt);
+    font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
+    -webkit-user-select:none;user-select:none;overflow-x:hidden;
+    display:flex;justify-content:center;min-height:100vh}
+  /* 向导窗口比内容高，底栏得钉在窗口底部，不然中间空一大块 */
+  .wrap{width:100%;max-width:430px;display:flex;flex-direction:column;
+    min-height:calc(100vh - 50px)}
+  .topbar{display:flex;align-items:center;gap:12px;height:26px;margin-bottom:22px}
+  .brand{display:inline-flex;align-items:center;font-size:13px;font-weight:600;color:#3a4250}
+  .brand .sep{display:inline-block;width:4px;height:4px;border-radius:50%;
+    background:#98a0ad;margin:0 7px}
+  .brand .en{font-weight:500;color:#98a0ad}
+  .dots{margin-left:auto;display:flex;gap:6px;align-items:center}
+  .dots i{width:6px;height:6px;border-radius:50%;background:#d5d9e0;transition:.25s}
+  .dots i.on{background:var(--brand);width:18px;border-radius:3px}
+  .langbtn{height:26px;padding:0 12px;border-radius:13px;border:1px solid #dfe4ec;
+    background:#fff;color:var(--brand);font:600 12px/1 inherit;cursor:pointer}
+
+  h1{font-size:20px;margin:0 0 6px;letter-spacing:-.2px}
+  .sub{color:var(--sub);font-size:13.5px;margin:0 0 20px;line-height:1.6}
+  .stage{flex:1;min-height:392px}
+
+  .checks{list-style:none;margin:0 0 16px;padding:0;border:1px solid var(--line);
+    border-radius:14px;background:var(--card);overflow:hidden}
+  .checks li{display:flex;align-items:center;gap:10px;padding:13px 16px;font-size:13.5px}
+  .checks li + li{border-top:1px solid var(--line)}
+  .checks .ico{width:16px;height:16px;border-radius:50%;flex:0 0 16px;
+    background:#e9ecf1;position:relative;transition:.2s}
+  .checks .ico::after{content:"";position:absolute;left:5px;top:2px;width:4px;height:8px;
+    border:solid #fff;border-width:0 2px 2px 0;transform:rotate(40deg);opacity:0}
+  .checks li.ok .ico{background:var(--ok)}
+  .checks li.ok .ico::after{opacity:1}
+  .checks li.bad .ico{background:var(--bad)}
+  .checks li.bad .ico::after{opacity:0}
+  .checks li em{margin-left:auto;font-style:normal;font-size:12.5px;color:var(--sub);
+    font-family:ui-monospace,Menlo,monospace}
+  .checks li.bad em{color:var(--bad)}
+
+  .note{background:#fff;border:1px solid var(--line);border-radius:11px;
+    padding:11px 13px;font-size:12.5px;color:var(--sub);line-height:1.65}
+  .note + .note{margin-top:10px}
+  .note.warn{background:#fdf6e8;border-color:#f2e2c2;color:var(--warn)}
+  .note b{color:inherit}
+  .note button{border:0;background:var(--brand);color:#fff;font:600 12px/1 inherit;
+    padding:6px 12px;border-radius:7px;cursor:pointer;margin-left:4px}
+
+  .qrwrap{display:flex;gap:18px;align-items:center;margin:0 0 16px}
+  .qrbox{background:#fff;border:1px solid var(--line);border-radius:12px;padding:9px;
+    flex:0 0 auto}
+  .qrbox svg{width:132px;height:132px;display:block}
+  .qrbox.small svg{width:86px;height:86px}
+  .qrmeta{min-width:0}
+  .qrmeta .lbl{font-size:12px;color:var(--sub);margin-bottom:6px}
+  .qrmeta .addr{font:600 13px/1.5 ui-monospace,Menlo,monospace;color:var(--brand);
+    overflow-wrap:anywhere}
+  .copybtn{margin-top:10px;border:1px solid var(--line);background:#fff;color:var(--txt);
+    font:500 12.5px/1 inherit;padding:8px 12px;border-radius:8px;cursor:pointer}
+
+  /* 任务栏示意图：上半截当桌面，下半截是任务栏条，面板浮在条的上方。
+     一整块 overflow:hidden 的话，面板会被裁掉一半。 */
+  .tb{position:relative;height:112px;background:#fbfbfa;border:1px solid #e2e2e2;
+    border-radius:10px;overflow:hidden;margin-bottom:16px}
+  .tb-bar{position:absolute;left:0;right:0;bottom:0;height:42px;background:#f3f3f3;
+    border-top:1px solid #e6e6e6;display:flex;align-items:center;
+    justify-content:flex-end;padding-right:10px}
+  .tb-r{display:flex;align-items:center;gap:9px}
+  .tb-r svg{display:block}
+  .appico{width:17px;height:17px;border-radius:4px;background:#1d4ed8;
+    display:flex;align-items:center;justify-content:center}
+  .appico i{width:6px;height:6px;border-radius:50%;background:#c0dd97}
+  .ime{font-size:12px;color:#1a1a18;border:1px solid #b9b9b6;border-radius:3px;
+    padding:0 4px;line-height:15px}
+  .clock{text-align:right;font-size:11px;line-height:1.25;color:#1a1a18;margin-right:2px}
+  .clock span{display:block;font-size:10.5px}
+  .pop{position:absolute;right:128px;bottom:44px;width:96px;height:56px;background:#fff;
+    border:1px solid #d9d9d6;border-radius:6px;padding:6px;opacity:0;
+    transform-origin:100% 100%;animation:popIn 6s ease-in-out infinite}
+  .pop .l1{height:5px;border-radius:3px;background:#dbe7f8;margin-bottom:4px}
+  .pop .l2{height:5px;border-radius:3px;background:#efefed;margin-bottom:4px}
+  .pop .l3{height:5px;border-radius:3px;background:#efefed}
+  .cur{position:absolute;right:232px;bottom:10px;opacity:0;
+    animation:curMove 6s ease-in-out infinite}
+  @keyframes popIn{
+    0%,18%{opacity:0;transform:scale(.8)}
+    26%{opacity:1;transform:scale(1)}
+    72%{opacity:1;transform:scale(1)}
+    82%,100%{opacity:0;transform:scale(.8)}}
+  @keyframes curMove{
+    0%{opacity:0;transform:translate(0,0)}
+    8%{opacity:1;transform:translate(0,0)}
+    18%{opacity:1;transform:translate(60px,-2px)}
+    24%{opacity:1;transform:translate(60px,-2px) scale(.9)}
+    28%{opacity:1;transform:translate(60px,-2px) scale(1)}
+    72%{opacity:1;transform:translate(60px,-2px)}
+    82%,100%{opacity:0;transform:translate(60px,-2px)}}
+
+  .acts{list-style:none;margin:0 0 14px;padding:0;font-size:13px}
+  .acts li{padding:9px 0;border-bottom:1px solid var(--line);line-height:1.6}
+  .acts li:last-child{border-bottom:0}
+  .acts b{font-weight:600}
+
+  .done{text-align:center;margin-bottom:6px}
+  .done .dot{display:inline-block;width:52px;height:52px;border-radius:50%;
+    background:#e8f7ee;color:var(--ok);font-size:28px;line-height:52px}
+  ol.steps4{margin:16px 0;padding:0 0 0 0;list-style:none;counter-reset:n}
+  ol.steps4 li{counter-increment:n;position:relative;padding:10px 0 10px 30px;
+    font-size:13.5px;line-height:1.6;border-bottom:1px solid var(--line)}
+  ol.steps4 li:last-child{border-bottom:0}
+  ol.steps4 li::before{content:counter(n);position:absolute;left:0;top:11px;
+    width:19px;height:19px;border-radius:50%;background:#eef3ff;color:var(--brand);
+    font:600 11.5px/19px inherit;text-align:center}
+  ol.steps4 i{display:inline-block;font-style:normal;font-size:11.5px;color:var(--warn);
+    background:#fdf6e8;border-radius:5px;padding:1px 6px;margin-left:5px;vertical-align:1px}
+  .mini{display:flex;gap:14px;align-items:center;background:#fff;border:1px solid var(--line);
+    border-radius:12px;padding:11px 13px;font-size:12.5px;color:var(--sub);line-height:1.6}
+
+  .foot{display:flex;align-items:center;gap:10px;margin-top:auto;padding-top:24px}
+  .foot .ghost{border:1px solid var(--line);background:#fff;color:var(--txt);
+    font:500 14px/1 inherit;padding:12px 20px;border-radius:10px;cursor:pointer}
+  .foot .primary{margin-left:auto;border:0;background:var(--brand);color:#fff;
+    font:600 14px/1 inherit;padding:13px 26px;border-radius:10px;cursor:pointer}
+  .foot button:active{transform:translateY(1px)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="topbar">
+    <span class="brand">随手传<span class="sep"></span><span class="en">DropToWin</span></span>
+    <div class="dots" id="dots"><i class="on"></i><i></i><i></i><i></i></div>
+    <button class="langbtn" id="langBtn">EN</button>
+  </div>
+
+  <div class="stage">
+
+    <section class="step" data-step="1">
+      <h1 data-k="s1t">正在准备</h1>
+      <p class="sub" data-k="s1s">检查这台电脑能不能被手机访问</p>
+      <ul class="checks">
+        <li id="ck-svc"><span class="ico"></span><span data-k="ckSvc">服务</span><em id="v-svc">…</em></li>
+        <li id="ck-port"><span class="ico"></span><span data-k="ckPort">端口</span><em id="v-port">…</em></li>
+        <li id="ck-fw"><span class="ico"></span><span data-k="ckFw">Windows 防火墙</span><em id="v-fw">…</em></li>
+        <li id="ck-ip"><span class="ico"></span><span data-k="ckIp">局域网地址</span><em id="v-ip">…</em></li>
+      </ul>
+      <div class="note warn" id="fwNote" hidden>
+        <span data-k="fwFix">防火墙没放行，手机连不上。</span>
+        <button id="fixFw" data-k="fix">修复</button>
+      </div>
+      <div class="note" data-k="s1n">手机和电脑要连同一个 Wi-Fi。公司网络、酒店网络常常把设备互相隔离，那种情况下换成手机热点也能用。</div>
+    </section>
+
+    <section class="step" data-step="2" hidden>
+      <h1 data-k="s2t">用手机扫这个码</h1>
+      <p class="sub" data-k="s2s">这一步只在安装时做一次，用来配置「快捷指令」（方式二）</p>
+      <div class="qrwrap">
+        <div class="qrbox">{{WQR}}</div>
+        <div class="qrmeta">
+          <div class="lbl" data-k="s2lbl">配置页</div>
+          <div class="addr">{{ADDR}}/setup</div>
+          <button class="copybtn" id="copyAddr" data-k="copy">复制地址</button>
+        </div>
+      </div>
+      <div class="note" data-k="s2n">用 iPhone 自带的「相机」扫，别用微信扫 —— 微信里打开跳来跳去，配快捷指令会很别扭。</div>
+    </section>
+
+    <section class="step" data-step="3" hidden>
+      <h1 data-k="s3t">认识右下角这个图标</h1>
+      <p class="sub" data-k="s3s">服务会一直待在后台，这个小图标就是它的入口</p>
+      <div class="tb">
+        <div class="pop"><div class="l1"></div><div class="l2"></div><div class="l3"></div></div>
+        <div class="cur">
+          <svg width="13" height="20" viewBox="0 0 13 20" aria-hidden="true">
+            <path d="M1 1 L1 15.2 L4.3 12 L6.2 16.6 L8.4 15.6 L6.5 11.1 L10.6 11.1 Z"
+              fill="#fff" stroke="#1a1a18" stroke-width="1.15" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="tb-bar">
+          <div class="tb-r">
+            <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 7.4 6 3.4 10 7.4" fill="none" stroke="#1a1a18" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <div class="appico"><i></i></div>
+            <svg width="15" height="13" viewBox="0 0 16 14" aria-hidden="true"><path d="M1 12.2a9.5 9.5 0 0 1 14 0M3.6 9.6a6 6 0 0 1 8.8 0M6.2 7a2.6 2.6 0 0 1 3.6 0" fill="none" stroke="#1a1a18" stroke-width="1.15" stroke-linecap="round"/></svg>
+            <svg width="15" height="13" viewBox="0 0 16 14" aria-hidden="true"><path d="M2 5.2h2.6L8 2.4v9.2L4.6 8.8H2z" fill="#1a1a18"/><path d="M10.4 5a3.4 3.4 0 0 1 0 4M12.2 3.2a6 6 0 0 1 0 7.6" fill="none" stroke="#1a1a18" stroke-width="1.1" stroke-linecap="round"/></svg>
+            <span class="ime">中</span>
+            <div class="clock"><b>20:42</b><span>2026/11/26</span></div>
+            <svg width="15" height="14" viewBox="0 0 16 15" aria-hidden="true"><path d="M2.2 5.4h11.6v8.4H2.2z" fill="#1a1a18"/><path d="M3.4 1.2h9.2v3.6H3.4z" fill="#1a1a18"/></svg>
+          </div>
+        </div>
+      </div>
+      <ul class="acts">
+        <li><b data-k="s3l">左键单击</b><span data-k="s3lv"> 打开面板：网址、二维码、打开收件箱、重启服务、退出</span></li>
+        <li><b data-k="s3r">右键单击</b><span data-k="s3rv"> 更多：打开向导、打开日志、检查更新、退出</span></li>
+      </ul>
+      <div class="note warn" data-k="s3n">没看到图标？点任务栏上的 <b>^</b> 展开隐藏区域，把它拖到任务栏上就固定住了。</div>
+    </section>
+
+    <section class="step" data-step="4" hidden>
+      <div class="done"><span class="dot">&#10003;</span></div>
+      <h1 style="text-align:center" data-k="s4t">电脑端已就绪</h1>
+      <p class="sub" style="text-align:center" data-k="s4s">下面这些在手机上操作</p>
+      <ol class="steps4">
+        <li><span data-k="s4a">手机打开互传页，选照片或文件，直接上传 —— 不用装任何东西</span></li>
+        <li><span data-k="s4b">微信 / 相册里点「分享」，选「发到电脑」</span><i data-k="s4bTag">需先添加快捷指令</i></li>
+        <li><span data-k="s4c">收到的东西都在电脑的「收件箱」文件夹里</span></li>
+      </ol>
+      <div class="mini">
+        <div class="qrbox small">{{MQR}}</div>
+        <div data-k="s4n">忘了互传页网址？随时回来点托盘图标，扫这个码就行。</div>
+      </div>
+    </section>
+
+  </div>
+
+  <div class="foot">
+    <button class="ghost" id="prev" data-k="prev">上一步</button>
+    <button class="primary" id="next" data-k="next">下一步</button>
+  </div>
+</div>
+
+<script>
+var T = {
+  zh: {}, en: {
+    s1t:"Getting ready", s1s:"Checking whether your phone can reach this PC",
+    ckSvc:"Service", ckPort:"Port", ckFw:"Windows Firewall", ckIp:"LAN address",
+    fwFix:"The firewall is blocking your phone.", fix:"Fix",
+    s1n:"Your phone and PC must be on the same Wi-Fi. Office and hotel networks often isolate devices — tethering to your phone's hotspot also works.",
+    s2t:"Scan this with your phone", s2s:"One-time step, only needed to set up the Shortcuts (Way 2)",
+    s2lbl:"Setup page", copy:"Copy address",
+    s2n:"Use the iPhone Camera app, not WeChat — WeChat's in-app browser makes the shortcut setup painful.",
+    s3t:"Meet the icon in your tray", s3s:"The service stays in the background; this little icon is its door",
+    s3l:"Left click", s3lv:" opens the panel: address, QR, inbox, restart, quit",
+    s3r:"Right click", s3rv:" more: wizard, log, check for updates, quit",
+    s3n:"Cannot see it? Click <b>^</b> on the taskbar to expand hidden icons, then drag it onto the taskbar to pin it.",
+    s4t:"The PC side is ready", s4s:"Now do the rest on your phone",
+    s4a:"Open the transfer page and upload photos or files directly — nothing to install",
+    s4b:"In WeChat or Photos tap Share, then pick \u201cSend to PC\u201d",
+    s4bTag:"needs the shortcut first",
+    s4c:"Everything you send lands in the Inbox folder on the PC",
+    s4n:"Forgot the address? Click the tray icon anytime and scan this code.",
+    prev:"Back", next:"Next", done:"Done", closeTip:"You can close this window now",
+    running:"running", available:"reachable", allowed:"allowed", blocked:"blocked",
+    unknown:"unknown", copied:"Copied"
+  }
+};
+var LANG = 'zh', STEP = 1;
+var ZH = {};
+document.querySelectorAll('[data-k]').forEach(function(el){ ZH[el.getAttribute('data-k')] = el.innerHTML; });
+
+function applyLang(lang){
+  LANG = lang;
+  document.querySelectorAll('[data-k]').forEach(function(el){
+    var k = el.getAttribute('data-k');
+    var v = (lang === 'en') ? T.en[k] : ZH[k];
+    if (v != null) el.innerHTML = v;
+  });
+  document.documentElement.lang = (lang === 'en') ? 'en' : 'zh-CN';
+  document.title = (lang === 'en') ? 'First run - DropToWin' : '第一次使用 · 随手传';
+  document.getElementById('langBtn').textContent = (lang === 'en') ? '中文' : 'EN';
+  syncFoot();
+}
+
+function show(n){
+  STEP = Math.max(1, Math.min(4, n));
+  document.querySelectorAll('.step').forEach(function(s){
+    s.hidden = (+s.getAttribute('data-step') !== STEP);
+  });
+  document.querySelectorAll('#dots i').forEach(function(d, i){
+    d.className = (i === STEP - 1) ? 'on' : '';
+  });
+  document.getElementById('prev').style.visibility = (STEP === 1) ? 'hidden' : 'visible';
+  syncFoot();
+}
+function syncFoot(){
+  var b = document.getElementById('next');
+  if (STEP === 4) { b.textContent = (LANG === 'en') ? T.en.done : '完成'; b.onclick = finish; }
+  else { b.textContent = (LANG === 'en') ? T.en.next : '下一步'; b.onclick = function(){ show(STEP + 1); }; }
+}
+function finish(){
+  try { window.close(); } catch(e) {}
+  setTimeout(function(){
+    var b = document.getElementById('next');
+    b.textContent = (LANG === 'en') ? T.en.closeTip : '可以关掉这个窗口了';
+    b.disabled = true; b.style.opacity = .6;
+  }, 260);
+}
+
+document.getElementById('prev').onclick = function(){ show(STEP - 1); };
+document.getElementById('langBtn').onclick = function(){ applyLang(LANG === 'en' ? 'zh' : 'en'); };
+document.getElementById('copyAddr').onclick = function(){
+  var t = document.querySelector('.addr').textContent.trim();
+  var ta = document.createElement('textarea');
+  ta.value = t; ta.style.cssText = 'position:fixed;opacity:0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); } catch(e) {}
+  document.body.removeChild(ta);
+  var b = this; var old = b.innerHTML;
+  b.innerHTML = (LANG === 'en') ? T.en.copied : '已复制';
+  setTimeout(function(){ b.innerHTML = old; }, 900);
+};
+
+/* 第一步是真体检，不是写死的对勾 */
+function mark(id, state, text){
+  var li = document.getElementById(id);
+  if (!li) return;
+  li.className = state;
+  var em = li.querySelector('em');
+  if (em && text != null) em.textContent = text;
+}
+fetch('/api/health', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(d){
+  mark('ck-svc', 'ok', 'v' + d.version);
+  mark('ck-port', 'ok', d.port + '');
+  if (d.firewall === true) mark('ck-fw', 'ok', LANG === 'en' ? T.en.allowed : '已放行');
+  else if (d.firewall === false) { mark('ck-fw', 'bad', LANG === 'en' ? T.en.blocked : '未放行'); document.getElementById('fwNote').hidden = false; }
+  else mark('ck-fw', '', LANG === 'en' ? T.en.unknown : '未知');
+  mark('ck-ip', 'ok', d.ip || '');
+}).catch(function(){
+  mark('ck-svc', 'bad', '×');
+  mark('ck-port', 'bad', '×');
+});
+
+document.getElementById('fixFw').onclick = function(){
+  var b = this; b.disabled = true; b.textContent = '…';
+  fetch('/api/allow-firewall', {method:'POST'}).then(function(r){ return r.json(); }).then(function(d){
+    if (d.ok) { mark('ck-fw', 'ok', LANG === 'en' ? T.en.allowed : '已放行');
+      document.getElementById('fwNote').hidden = true; }
+    else { b.disabled = false; b.textContent = (LANG === 'en') ? T.en.fix : '修复'; }
+  }).catch(function(){ b.disabled = false; b.textContent = '修复'; });
+};
+
+var q = '';
+try { q = new URLSearchParams(location.search).get('lang') || ''; } catch(e) {}
+applyLang(q.indexOf('en') === 0 ? 'en' : 'zh');
+var st = 1;
+try { st = parseInt(new URLSearchParams(location.search).get('step') || '1', 10) || 1; } catch(e) {}
+show(st);
+</script>
+</body>
+</html>
+"""
+
 
 # ---------------------------------------------------------------- 服务
 
@@ -2430,6 +2854,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, render_setup_page(lan_ip(), PORT),
                        "text/html; charset=utf-8")
             return
+        if path == "/welcome":
+            self._send(200, render_wizard_page(lan_ip(), PORT),
+                       "text/html; charset=utf-8")
+            return
+        if path == "/api/health":
+            self._json({
+                "ok": True, "version": VERSION, "port": PORT,
+                "ip": lan_ip(), "ips": lan_ips(),
+                "heic": HEIC_SUPPORT,
+                "firewall": firewall_allowed(),
+            })
+            return
+        if path == "/api/wake":
+            # 已经有一个实例在跑：把它的托盘面板唤起来，然后新进程自己退出
+            try:
+                import tray
+                tray.wake()
+            except Exception:
+                pass
+            self._json({"ok": True})
+            return
         if path == "/api/list":
             self._json({"folders": self._collect()})
             return
@@ -2468,6 +2913,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._post_file64(parsed.query)
             elif path == "/api/file":
                 self._post_file(parsed.query)
+            elif path == "/api/allow-firewall":
+                self._json({"ok": allow_firewall()})
             else:
                 self._send(404, "Not found")
         except Exception as e:  # noqa: BLE001
@@ -2903,9 +3350,9 @@ def do_uninstall(dry: bool = False) -> int:
     return 0
 
 
-def _open_setup(ip: str, port: int):
-    """把配置页弹出来。优先用 Edge 的 app 模式（没有地址栏，像个弹窗）。"""
-    url = f"http://{ip}:{port}/setup"
+def _open_window(url: str, size: str = "560,900") -> bool:
+    """用 Edge/Chrome 的 app 模式开一个没有地址栏的窗口，看起来就像自己弹的。
+    找不到浏览器就退回默认浏览器（会带地址栏，但至少能看）。"""
     for exe in (
         os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), r"Microsoft\Edge\Application\msedge.exe"),
         os.path.join(os.environ.get("PROGRAMFILES", ""), r"Microsoft\Edge\Application\msedge.exe"),
@@ -2915,7 +3362,7 @@ def _open_setup(ip: str, port: int):
         if exe and os.path.isfile(exe):
             try:
                 subprocess.Popen(
-                    [exe, f"--app={url}", "--window-size=560,900"],
+                    [exe, f"--app={url}", f"--window-size={size}"],
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
                 return True
@@ -2925,8 +3372,140 @@ def _open_setup(ip: str, port: int):
         os.startfile(url)  # 没有 Edge/Chrome 就交给默认浏览器
         return True
     except Exception as exc:
-        print(f"  打开配置页失败：{exc}，请手动访问 {url}")
+        print(f"  打开页面失败：{exc}，请手动访问 {url}")
         return False
+
+
+def _open_setup(ip: str, port: int):
+    return _open_window(f"http://{ip}:{port}/setup")
+
+
+def _open_wizard(ip: str = "", port: int = 0):
+    """新手向导。窗口高一点，四步内容一屏放得下。"""
+    ip = ip or lan_ip()
+    port = port or PORT
+    return _open_window(f"http://{ip}:{port}/welcome", "560,780")
+
+
+# ---------------------------------------------------------------- 托盘宿主
+
+class _TrayHost:
+    """把服务自己的东西交给 tray.py。exe 版托盘就靠这个接进来的。"""
+
+    title = "随手传"
+
+    def __init__(self):
+        self.port = PORT
+        self.version = VERSION
+        self.base_dir = BASE_DIR
+        self.inbox_dir = INBOX_DIR
+        self.log_path = LOG_PATH
+
+    @staticmethod
+    def qr_matrix(text):
+        return _qr_matrix(text)
+
+    def probe(self):
+        s = socket.socket()
+        s.settimeout(1.5)
+        try:
+            return s.connect_ex(("127.0.0.1", PORT)) == 0
+        finally:
+            s.close()
+
+    def restart_service(self):
+        """单进程版的重启 = 把自己换掉。
+
+        先起一个新进程（它会等端口释放），然后当前进程直接退场。
+        不走 os.exec，是因为 Windows 上没法原地替换正在运行的 exe。
+        """
+        try:
+            if _COMPILED:
+                cmd = [sys.executable]
+            else:
+                cmd = [sys.executable, os.path.abspath(__file__)]
+            cmd += [a for a in sys.argv[1:] if a not in ("--restarting",)]
+            cmd.append("--restarting")
+            subprocess.Popen(
+                cmd, cwd=HERE, close_fds=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=(subprocess.DETACHED_PROCESS
+                               | subprocess.CREATE_NEW_PROCESS_GROUP),
+            )
+        except Exception as exc:
+            print(f"  重启失败: {exc}")
+            return False
+        threading.Timer(0.3, lambda: os._exit(0)).start()
+        return True
+
+    def autostart_enabled(self):
+        lnk = os.path.join(os.environ.get("APPDATA", ""),
+                           r"Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk")
+        return os.path.isfile(lnk)
+
+    def set_autostart(self, on):
+        """exe 版用启动文件夹里的快捷方式，跟 enable-autostart.bat 同一套。"""
+        lnk = os.path.join(os.environ.get("APPDATA", ""),
+                           r"Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk")
+        try:
+            if on:
+                refresh_tray = _refresh_autostart_lnk(lnk)
+                return refresh_tray
+            if os.path.isfile(lnk):
+                os.remove(lnk)
+            return True
+        except Exception as exc:
+            print(f"  改自启失败: {exc}")
+            return False
+
+    def open_wizard(self):
+        return _open_wizard()
+
+    def quit_all(self):
+        # 单进程：托盘就是服务，退托盘等于停服务
+        threading.Timer(0.3, lambda: os._exit(0)).start()
+
+
+def _refresh_autostart_lnk(lnk: str) -> bool:
+    """建启动文件夹快捷方式。用 PowerShell 一行搞定，避免引 pywin32。"""
+    target = sys.executable if _COMPILED else sys.executable
+    args = "" if _COMPILED else '"%s" --quiet' % os.path.abspath(__file__)
+    ps = (
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('%s');"
+        "$s.TargetPath='%s';$s.Arguments='%s';$s.WorkingDirectory='%s';"
+        "$s.WindowStyle=7;$s.Save()"
+    ) % (lnk.replace("'", "''"), target.replace("'", "''"),
+         args.replace("'", "''"), HERE.replace("'", "''"))
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       capture_output=True, timeout=20,
+                       creationflags=0x08000000)
+    except Exception:
+        return False
+    return os.path.isfile(lnk)
+
+
+def _wake_existing() -> bool:
+    """8899 上已经有实例在跑？把它的面板叫出来，返回 True 让本进程退出。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/wake",
+                                    timeout=1.5) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _bind_server(timeout: float = 12.0):
+    """绑端口。刚重启时上一个进程可能还没完全放手，给它一点时间。"""
+    end = time.time() + timeout
+    while True:
+        try:
+            return Server(("0.0.0.0", PORT), Handler)
+        except OSError:
+            if time.time() > end:
+                raise
+            time.sleep(0.4)
 
 
 def main():
@@ -2934,6 +3513,13 @@ def main():
 
     ip = lan_ip()
     quiet = "--quiet" in sys.argv
+    restarting = "--restarting" in sys.argv
+
+    # 已经在跑了：把已有实例的面板唤起来，自己悄悄退场。
+    # 不这么做的话，用户再双击一次 exe 就是「端口被占 → 进程直接死」，看着像没反应。
+    if not restarting and _wake_existing():
+        return
+
     print("=" * 52)
     print(f"  iPhone ⇄ PC 互传服务 v{VERSION} 已启动")
     print("=" * 52)
@@ -2950,12 +3536,30 @@ def main():
     print(f"  HEIC→JPG:        {heic}")
     print("  停止: Ctrl+C")
     print("=" * 52)
+
+    httpd = _bind_server()
+
+    # 托盘。挂在后台线程里跑消息循环，主线程继续 serve_forever。
+    # 托盘起不来不影响传文件，只影响那个图标。
     try:
-        with Server(("0.0.0.0", PORT), Handler) as httpd:
-            # 双击 exe 的人多半不知道接下来干什么，直接把配置页弹出来；
-            # 开机自启（快捷方式带 --quiet）不弹，免得每次开机都跳窗口。
-            if not quiet and _COMPILED:
-                threading.Timer(0.8, lambda: _open_setup(ip, PORT)).start()
+        import tray
+        threading.Thread(target=tray.run, args=(_TrayHost(),), daemon=True).start()
+    except Exception as exc:
+        print(f"  托盘不可用: {exc}")
+
+    # 首次运行直接弹向导：新装的人不知道接下来干什么，得有人领着走一遍。
+    # 看过一次就写标记，之后开机自启不再打扰；想重看走托盘里的「?」。
+    if not quiet and not restarting:
+        if not os.path.exists(WELCOMED):
+            threading.Timer(0.8, lambda: _open_wizard(ip, PORT)).start()
+            try:
+                with open(WELCOMED, "w", encoding="utf-8") as f:
+                    f.write(datetime.datetime.now().isoformat(timespec="seconds"))
+            except OSError:
+                pass
+
+    try:
+        with httpd:
             httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止。")

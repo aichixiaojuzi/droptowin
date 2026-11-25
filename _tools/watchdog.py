@@ -108,7 +108,9 @@ def start_service():
     # 启动横幅里的特殊字符触发 UnicodeEncodeError 导致服务秒崩
     env["PYTHONIOENCODING"] = "utf-8"
     subprocess.Popen(
-        [sys.executable, TARGET],
+        # --quiet：守护拉起的进程只负责服务，别去弹浏览器。
+        # 新手向导走 install.ps1（装完直接开）或托盘里的「?」。
+        [sys.executable, TARGET, "--quiet"],
         cwd=HERE,
         creationflags=flags,
         close_fds=True,

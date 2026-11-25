@@ -40,6 +40,7 @@ WM_PROBE = WM_APP + 2         # 探测线程 -> UI 线程
 WM_UPDATE = WM_APP + 3        # 检查更新线程 -> UI 线程
 WM_DLPROG = WM_APP + 4        # 下载线程 -> UI 线程
 WM_DLDONE = WM_APP + 5
+WM_WAKE = WM_APP + 6          # 别的进程（或网页）要求把面板弹出来
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
@@ -123,6 +124,7 @@ C_BLUE_BG = (230, 241, 251)
 C_CHIP = (245, 245, 243)
 C_DIV = (239, 239, 237)
 C_HOVER = (245, 245, 243)
+C_PRESS = (226, 226, 222)
 C_RED = (163, 45, 45)
 C_GREEN = (99, 153, 34)
 C_AMBER = (186, 117, 23)
@@ -273,6 +275,9 @@ user32.AppendMenuW.argtypes = [_HP, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
 user32.TrackPopupMenu.argtypes = [_HP, wt.UINT, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_int, _HP, _HP]
 user32.DestroyMenu.argtypes = [_HP]
+user32.SetCapture.argtypes = [_HP]
+user32.SetCapture.restype = _HP
+user32.ReleaseCapture.argtypes = []
 user32.SetTimer.argtypes = [_HP, ctypes.c_size_t, wt.UINT, _HP]
 user32.KillTimer.argtypes = [_HP, ctypes.c_size_t]
 user32.InvalidateRect.argtypes = [_HP, ctypes.POINTER(wt.RECT), wt.BOOL]
@@ -523,6 +528,11 @@ class Host:
     def quit_all(self):
         """退出：停服务 + 结束自己。默认什么都不做。"""
 
+    def open_wizard(self):
+        """把新手向导调出来。宿主自己会弹窗口就返回 True，否则返回 False，
+        tray 会退回「用默认浏览器打开 /welcome」。"""
+        return False
+
     def probe(self):
         s = socket.socket()
         s.settimeout(1.5)
@@ -547,6 +557,7 @@ class Tray:
         self._probe_fails = 0
         self._started_at = time.time()
         self._hover = None
+        self._pressed = None
         self._hot = []
         self._copied_until = 0.0
         self._hidden_at = 0.0
@@ -669,6 +680,8 @@ class Tray:
         L = {}
         L["W"] = W
         L["header"] = (P(14), y, W - P(14), y + P(18))
+        # 右上角「?」：随时重看新手向导。放标题行最右边，不占主按钮的位置
+        L["help"] = (W - P(14) - P(18), y, W - P(14), y + P(18))
         y += P(18) + P(11)
 
         if self.update_info:
@@ -711,7 +724,8 @@ class Tray:
         L["H"] = y
 
         # 命中区一次算好，画和点共用，不允许两处坐标各写一遍
-        self._hot = [(k, L[k]) for k in ("copy", "b1", "b2", "b3", "chk", "upd_btn")
+        self._hot = [(k, L[k]) for k in ("copy", "b1", "b2", "b3", "chk",
+                                         "upd_btn", "help")
                      if k in L]
         return L
 
@@ -747,11 +761,19 @@ class Tray:
             gdi32.DeleteObject(br)
 
             tx = hb[0] + 2 * dr + self.P(7)
-            self._text(mem, self._status_text(), (tx, hb[1], hb[2] - self.P(60), hb[3]),
+            hp = L["help"]
+            self._text(mem, self._status_text(),
+                       (tx, hb[1], hp[0] - self.P(44), hb[3]),
                        13, C_TEXT, weight=500)
             self._text(mem, "v" + str(self.host.version),
-                       (hb[2] - self.P(56), hb[1], hb[2], hb[3]),
+                       (hp[0] - self.P(62), hb[1], hp[0] - self.P(6), hb[3]),
                        11, C_MUTED, align=DT_RIGHT)
+            # 「?」：点开新手向导，随时能重看
+            hh = self._hover == "help"
+            hpq = self._pressed == "help"
+            self._round(mem, hp, C_PRESS if hpq else (C_HOVER if hh else C_BG),
+                        9, border=(219, 219, 216) if not hh else (200, 200, 196))
+            self._text(mem, "?", hp, 12, C_TEXT, align=DT_CENTER, weight=500)
 
             # ---- 更新条
             if self.update_info:
@@ -773,7 +795,7 @@ class Tray:
 
             # ---- 地址行
             ab = L["addr"]
-            self._round(mem, ab, C_CHIP, 6)
+            self._round(mem, ab, C_PRESS if self._pressed == "copy" else C_CHIP, 6)
             self._text(mem, "%s:%d" % (lan_ip(), self.host.port),
                        (ab[0] + self.P(8), ab[1], L["copy"][0] - self.P(2), ab[3]),
                        12, C_TEXT, face="Consolas")
@@ -804,19 +826,25 @@ class Tray:
                         user32.FillRect(mem, ctypes.byref(rc2), hb2)
                 gdi32.DeleteObject(hb2)
             qt = L["qrtext"]
-            self._text(mem, "iPhone 扫码打开", (qt[0], qt[1], qt[2], qt[1] + self.P(16)),
+            self._text(mem, "扫码传文件", (qt[0], qt[1], qt[2], qt[1] + self.P(16)),
                        12, C_TEXT, weight=500)
-            self._text(mem, "扫码直进配置页", (qt[0], qt[1] + self.P(18), qt[2],
+            self._text(mem, "忘了网址就扫一下", (qt[0], qt[1] + self.P(18), qt[2],
                                               qt[1] + self.P(32)), 11, C_MUTED)
-            self._text(mem, "也可以在 Safari 里手输", (qt[0], qt[1] + self.P(34), qt[2],
-                                                    qt[1] + self.P(48)), 11, C_MUTED)
+            self._text(mem, "手机直接进互传页", (qt[0], qt[1] + self.P(34), qt[2],
+                                            qt[1] + self.P(48)), 11, C_MUTED)
 
-            # ---- 三个按钮
+            # ---- 三个按钮（按下时压深一档 + 文字下沉 1px，做点击反馈）
             for key, label in (("b1", "收件箱"), ("b2", "重启服务"), ("b3", "退出")):
                 bb = L[key]
-                hot = self._hover == key
-                self._round(mem, bb, C_HOVER if hot else C_BG, 6, border=C_BORDER)
-                self._text(mem, label, bb, 12, C_TEXT, align=DT_CENTER)
+                hh = self._hover == key
+                pq = self._pressed == key
+                fill = C_PRESS if pq else (C_HOVER if hh else C_BG)
+                self._round(mem, bb, fill, 6,
+                            border=(200, 200, 196) if (hh or pq) else C_BORDER)
+                dy = self.P(1) if pq else 0
+                self._text(mem, label,
+                           (bb[0], bb[1] + dy, bb[2], bb[3] + dy),
+                           12, C_TEXT, align=DT_CENTER)
 
             # ---- 分隔线
             self._fill(mem, (self.P(14), L["div"], L["W"] - self.P(14),
@@ -866,13 +894,23 @@ class Tray:
             user32.EndPaint(self.hwnd, ctypes.byref(ps))
 
     def _qrmatrix(self):
-        url = self._url() + "/setup"
+        # 面板上的码指向互传页（/），配置页只在安装向导里出现一次。
+        # 用户日常想传东西、又忘了网址，扫这个直接进能传文件的页面。
+        url = self._url()
         if self._qr and self._qr[0] == url:
             return self._qr[1]
         m = None
         try:
-            import droptowin as dw          # 复用服务里现成的编码器
-            m = dw._qr_matrix(url)
+            # 优先用宿主传进来的编码器。exe 版 droptowin 是 __main__，
+            # `import droptowin` 会再加载一份副本，状态就分家了。
+            fn = getattr(self.host, "qr_matrix", None)
+            if callable(fn):
+                m = fn(url)
+            else:
+                dw = sys.modules.get("droptowin")
+                if dw is None:
+                    import droptowin as dw
+                m = dw._qr_matrix(url)
         except Exception:
             m = None
         self._qr = (url, m)
@@ -920,6 +958,7 @@ class Tray:
     def _hide_panel(self):
         if not user32.IsWindowVisible(self.hwnd):
             return
+        self._pressed = None
         user32.ShowWindow(self.hwnd, SW_HIDE)
         self._hidden_at = time.time()
 
@@ -951,7 +990,7 @@ class Tray:
         return nid
 
     def _tip(self):
-        url = self._url() + "/setup"
+        url = self._url()
         if self.state == "ok":
             return "%s v%s · %s" % (self.host.title, self.host.version, url)
         return "%s %s · 点我查看 · %s" % (self.host.title, self._status_text(), url)
@@ -1100,8 +1139,12 @@ class Tray:
 
     def _menu(self):
         hmenu = user32.CreatePopupMenu()
+        user32.AppendMenuW(hmenu, MF_STRING, 201, "打开向导")
+        user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(hmenu, MF_STRING, 101, "打开日志")
         user32.AppendMenuW(hmenu, MF_STRING, 102, "检查更新")
+        user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+        user32.AppendMenuW(hmenu, MF_STRING, 103, "退出")
         pt = wt.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
         user32.SetForegroundWindow(self.hwnd)
@@ -1109,7 +1152,9 @@ class Tray:
                                     TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.hwnd, None)
         user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
         user32.DestroyMenu(hmenu)
-        if cmd == 101:
+        if cmd == 201:
+            self._open_wizard()
+        elif cmd == 101:
             p = self.host.log_path
             if p and os.path.isfile(p):
                 open_path(p)
@@ -1118,8 +1163,19 @@ class Tray:
         elif cmd == 102:
             self.check_update()
             self.balloon("检查更新", "正在连接 GitHub …")
+        elif cmd == 103:
+            self._quit()
 
     # ---------------- 点击
+
+    def _open_wizard(self):
+        """把新手向导调出来。宿主能自己弹就用宿主的，不然丢给默认浏览器。"""
+        try:
+            if hasattr(self.host, "open_wizard") and self.host.open_wizard():
+                return
+        except Exception:
+            pass
+        open_path(self._url() + "/welcome?from=tray")
 
     def _hit(self, x, y):
         for key, box in self._hot:
@@ -1137,6 +1193,9 @@ class Tray:
                 user32.SetTimer(self.hwnd, 9, 900, None)
             except Exception:
                 pass
+        elif key == "help":
+            self._hide_panel()
+            self._open_wizard()
         elif key == "b1":
             self._hide_panel()
             open_path(self.host.inbox_dir)
@@ -1205,6 +1264,12 @@ class Tray:
                 self.set_state(getattr(self, "_want", self.state))
                 return 0
 
+            if msg == WM_WAKE:
+                # 有人（第二次双击 exe / 网页点了按钮）要求露个面
+                if not user32.IsWindowVisible(self.hwnd):
+                    self._show_panel()
+                return 0
+
             if msg == WM_UPDATE:
                 if self.update_info:
                     self._resize_panel()
@@ -1240,8 +1305,22 @@ class Tray:
                 x = ctypes.c_short(lparam & 0xFFFF).value
                 y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
                 key = self._hit(x, y)
-                if key != self._hover:
+                if key != self._hover or (self._pressed and key != self._pressed):
                     self._hover = key
+                    # 按住往后拖出这个按钮 = 取消，跟系统按钮一致
+                    if self._pressed and key != self._pressed:
+                        self._pressed = None
+                    user32.InvalidateRect(self.hwnd, None, True)
+                return 0
+
+            if msg == WM_LBUTTONDOWN:
+                x = ctypes.c_short(lparam & 0xFFFF).value
+                y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                key = self._hit(x, y)
+                if key:
+                    # 按下先变色，松手才真正执行 —— 用户要的「按压感」
+                    self._pressed = key
+                    user32.SetCapture(self.hwnd)
                     user32.InvalidateRect(self.hwnd, None, True)
                 return 0
 
@@ -1249,8 +1328,16 @@ class Tray:
                 x = ctypes.c_short(lparam & 0xFFFF).value
                 y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
                 key = self._hit(x, y)
-                if key:
+                was = self._pressed
+                self._pressed = None
+                try:
+                    user32.ReleaseCapture()
+                except Exception:
+                    pass
+                if key and (was is None or key == was):
                     self._click(key)
+                else:
+                    user32.InvalidateRect(self.hwnd, None, True)
                 return 0
 
             if msg == WM_CLOSE:
@@ -1395,4 +1482,19 @@ def _set_clipboard(text):
 
 def run(host):
     """阻塞式入口。返回说明用户点了「退出」。"""
-    Tray(host).run()
+    global _INSTANCE
+    t = Tray(host)
+    _INSTANCE = t
+    t.run()
+
+
+_INSTANCE = None
+
+
+def wake():
+    """从别的线程/进程把面板叫出来。没有实例就什么都不做。"""
+    t = _INSTANCE
+    if t is not None and t.hwnd:
+        user32.PostMessageW(t.hwnd, WM_WAKE, 0, 0)
+        return True
+    return False

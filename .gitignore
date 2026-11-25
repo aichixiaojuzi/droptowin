@@ -3,6 +3,7 @@ _tools/access.log
 _tools/watchdog.log
 _tools/droptowin.out
 _tools/sync_state.json
+.welcomed
 
 # 本机配置（含个人路径和快捷指令链接）/ local config
 _tools/config.json
