@@ -1359,11 +1359,15 @@ def render_setup_page(ip: str, port: int) -> str:
 
 
 def render_wizard_page(ip: str, port: int) -> str:
-    """首次运行向导。两个二维码：第 2 步给配置页，第 4 步给互传页。"""
+    """首次运行向导。三个二维码：配置页、互传页、以及示意图里那个小面板的。"""
     page = WIZARD_PAGE.replace(
         "{{WQR}}", qr_svg(f"http://{ip}:{port}/setup", scale=5, quiet=2))
     page = page.replace(
         "{{MQR}}", qr_svg(f"http://{ip}:{port}", scale=4, quiet=2))
+    page = page.replace(
+        "{{PQR}}", qr_svg(f"http://{ip}:{port}", scale=2, quiet=1))
+    page = page.replace("{{WVER}}", "v" + VERSION)
+    page = page.replace("{{ADDRSHORT}}", f"{ip}:{port}")
     page = page.replace("{{ADDR}}", f"http://{ip}:{port}")
     return page.replace("{{IP}}", ip).replace("{{PORT}}", str(port))
 
@@ -1585,7 +1589,7 @@ PAGE = r"""<!DOCTYPE html>
   <button type="button" class="langbtn" id="langBtn" onclick="toggleLang()">EN</button>
 </div>
 
-<h1>iPhone ⇄ PC</h1>
+<h1 data-i18n="ptitle">局域网互传</h1>
 <div class="hint" data-i18n="hint">文本直进电脑剪贴板，文件直落共享文件夹</div>
 
 <div class="card">
@@ -1630,6 +1634,7 @@ var $ = function(s){ return document.querySelector(s); };
 document.addEventListener("touchstart", function(){}, {passive:true});
 
 var T = {
+  ptitle:      {zh: "局域网互传", en: "LAN transfer"},
   hint:        {zh: "文本直进电脑剪贴板，文件直落共享文件夹", en: "Text goes straight to the PC clipboard, files land in the shared folder"},
   clipT:       {zh: "电脑剪贴板", en: "PC clipboard"},
   clipNote:    {zh: "电脑复制的内容会显示在这里，图片可长按保存，文件可点下载。", en: "Anything you copy on the PC shows up here \u2014 long-press images, download files."},
@@ -2525,41 +2530,74 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
 
   /* 任务栏示意图：上半截当桌面，下半截是任务栏条，面板浮在条的上方。
      一整块 overflow:hidden 的话，面板会被裁掉一半。 */
-  .tb{position:relative;height:112px;background:#fbfbfa;border:1px solid #e2e2e2;
+  .tb{position:relative;height:160px;background:#fbfbfb;border:1px solid #e2e2e2;
     border-radius:10px;overflow:hidden;margin-bottom:16px}
-  .tb-bar{position:absolute;left:0;right:0;bottom:0;height:42px;background:#f3f3f3;
+  .tb-bar{position:absolute;left:0;right:0;bottom:0;height:44px;background:#f3f3f3;
     border-top:1px solid #e6e6e6;display:flex;align-items:center;
-    justify-content:flex-end;padding-right:10px}
-  .tb-r{display:flex;align-items:center;gap:9px}
+    justify-content:flex-end;padding-right:12px;z-index:1}
+  .tb-r{display:flex;align-items:center;gap:10px}
   .tb-r svg{display:block}
-  .appico{width:17px;height:17px;border-radius:4px;background:#1d4ed8;
-    display:flex;align-items:center;justify-content:center}
+  .appico{width:18px;height:18px;border-radius:4px;background:#1d4ed8;
+    display:flex;align-items:center;justify-content:center;
+    animation:icoTap 6s ease-in-out infinite}
   .appico i{width:6px;height:6px;border-radius:50%;background:#c0dd97}
   .ime{font-size:12px;color:#1a1a18;border:1px solid #b9b9b6;border-radius:3px;
     padding:0 4px;line-height:15px}
   .clock{text-align:right;font-size:11px;line-height:1.25;color:#1a1a18;margin-right:2px}
   .clock span{display:block;font-size:10.5px}
-  .pop{position:absolute;right:128px;bottom:44px;width:96px;height:56px;background:#fff;
-    border:1px solid #d9d9d6;border-radius:6px;padding:6px;opacity:0;
-    transform-origin:100% 100%;animation:popIn 6s ease-in-out infinite}
-  .pop .l1{height:5px;border-radius:3px;background:#dbe7f8;margin-bottom:4px}
-  .pop .l2{height:5px;border-radius:3px;background:#efefed;margin-bottom:4px}
-  .pop .l3{height:5px;border-radius:3px;background:#efefed}
-  .cur{position:absolute;right:232px;bottom:10px;opacity:0;
+
+  /* 弹出的是「真实面板」的缩小版，不是三根灰条。
+     右边缘贴着屏幕右边，跟真机上面板的落点一致。 */
+  .pop{position:absolute;right:10px;bottom:44px;width:262px;height:172px;
+    transform:scale(.62);transform-origin:100% 100%;opacity:0;
+    animation:popFade 6s ease-in-out infinite}
+  .pop .p-body{background:#fff;border:1px solid #dcdcd9;border-radius:10px;
+    padding:12px;height:100%;box-shadow:0 12px 26px rgba(18,32,64,.13);
+    animation:popLift 6s ease-in-out infinite}
+  .p-head{display:flex;align-items:center;gap:7px;margin-bottom:10px}
+  .p-head i{width:8px;height:8px;border-radius:50%;background:#639922}
+  .p-head b{font-size:13px;font-weight:500;color:#2c2c2a}
+  .p-head span{margin-left:auto;font-size:11px;color:#888780}
+  .p-head em{font-style:normal;width:18px;height:18px;border-radius:50%;
+    border:1px solid #dcdcd9;color:#5f5e5a;font-size:11px;line-height:16px;
+    text-align:center;margin-left:6px}
+  .p-addr{display:flex;align-items:center;background:#f5f5f3;border-radius:6px;
+    padding:6px 8px;margin-bottom:10px}
+  .p-addr span{font:12px/1 ui-monospace,Menlo,monospace;color:#2c2c2a}
+  .p-addr u{margin-left:auto;text-decoration:none;font-size:11px;color:#185fa5}
+  .p-mid{display:flex;gap:10px;align-items:center;margin-bottom:10px}
+  .p-qr{width:58px;height:58px;flex:0 0 58px;border:1px solid #e4e4e2;
+    border-radius:4px;padding:4px;box-sizing:border-box}
+  .p-qr svg{width:100%;height:100%;display:block}
+  .p-txt b{display:block;font-size:12px;font-weight:500;color:#2c2c2a;margin-bottom:3px}
+  .p-txt span{font-size:11px;color:#888780}
+  .p-btns{display:flex;gap:6px}
+  .p-btns span{flex:1;text-align:center;font-size:12px;color:#444441;
+    border:1px solid #e4e4e2;border-radius:6px;padding:5px 0}
+
+  .cur{position:absolute;right:226px;bottom:6px;width:16px;height:25px;opacity:0;
+    filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.28));z-index:3;
     animation:curMove 6s ease-in-out infinite}
-  @keyframes popIn{
-    0%,18%{opacity:0;transform:scale(.8)}
-    26%{opacity:1;transform:scale(1)}
-    72%{opacity:1;transform:scale(1)}
-    82%,100%{opacity:0;transform:scale(.8)}}
+  @keyframes popFade{
+    0%,19%{opacity:0}
+    25%,74%{opacity:1}
+    84%,100%{opacity:0}}
+  @keyframes popLift{
+    0%,19%{transform:translateY(10px) scale(.96)}
+    28%,74%{transform:translateY(0) scale(1)}
+    84%,100%{transform:translateY(10px) scale(.96)}}
+  @keyframes icoTap{
+    0%,17%{transform:scale(1)}
+    20%{transform:scale(.86)}
+    24%,100%{transform:scale(1)}}
   @keyframes curMove{
-    0%{opacity:0;transform:translate(0,0)}
-    8%{opacity:1;transform:translate(0,0)}
-    18%{opacity:1;transform:translate(60px,-2px)}
-    24%{opacity:1;transform:translate(60px,-2px) scale(.9)}
-    28%{opacity:1;transform:translate(60px,-2px) scale(1)}
-    72%{opacity:1;transform:translate(60px,-2px)}
-    82%,100%{opacity:0;transform:translate(60px,-2px)}}
+    0%{opacity:1;transform:translate(0,0)}
+    6%{opacity:1;transform:translate(8px,-2px)}
+    16%{opacity:1;transform:translate(47px,-2px)}
+    20%{opacity:1;transform:translate(47px,-2px)}
+    24%{opacity:1;transform:translate(47px,-2px)}
+    74%{opacity:1;transform:translate(47px,-2px)}
+    84%,100%{opacity:0;transform:translate(47px,-2px)}}
 
   .acts{list-style:none;margin:0 0 14px;padding:0;font-size:13px}
   .acts li{padding:9px 0;border-bottom:1px solid var(--line);line-height:1.6}
@@ -2634,16 +2672,25 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
       <h1 data-k="s3t">认识右下角这个图标</h1>
       <p class="sub" data-k="s3s">服务会一直待在后台，这个小图标就是它的入口</p>
       <div class="tb">
-        <div class="pop"><div class="l1"></div><div class="l2"></div><div class="l3"></div></div>
+        <div class="pop">
+          <div class="p-body">
+            <div class="p-head"><i></i><b>服务运行中</b><span>{{WVER}}</span><em>?</em></div>
+            <div class="p-addr"><span>{{ADDRSHORT}}</span><u>复制</u></div>
+            <div class="p-mid">
+              <div class="p-qr">{{PQR}}</div>
+              <div class="p-txt"><b>扫码传文件</b><span>忘了网址就扫一下</span></div>
+            </div>
+            <div class="p-btns"><span>收件箱</span><span>重启服务</span><span>退出</span></div>
+          </div>
+        </div>
         <div class="cur">
-          <svg width="13" height="20" viewBox="0 0 13 20" aria-hidden="true">
-            <path d="M1 1 L1 15.2 L4.3 12 L6.2 16.6 L8.4 15.6 L6.5 11.1 L10.6 11.1 Z"
-              fill="#fff" stroke="#1a1a18" stroke-width="1.15" stroke-linejoin="round"/>
+          <svg width="16" height="25" viewBox="0 0 13 20" aria-hidden="true">
+            <path d="M1 1 L1 16.2 L4.6 12.6 L7.1 18.4 L9.6 17.3 L7.2 11.6 L11.6 11.6 Z"
+              fill="#ffffff" stroke="#1a1a18" stroke-width="1.05" stroke-linejoin="round"/>
           </svg>
         </div>
         <div class="tb-bar">
           <div class="tb-r">
-            <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 7.4 6 3.4 10 7.4" fill="none" stroke="#1a1a18" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <div class="appico"><i></i></div>
             <svg width="15" height="13" viewBox="0 0 16 14" aria-hidden="true"><path d="M1 12.2a9.5 9.5 0 0 1 14 0M3.6 9.6a6 6 0 0 1 8.8 0M6.2 7a2.6 2.6 0 0 1 3.6 0" fill="none" stroke="#1a1a18" stroke-width="1.15" stroke-linecap="round"/></svg>
             <svg width="15" height="13" viewBox="0 0 16 14" aria-hidden="true"><path d="M2 5.2h2.6L8 2.4v9.2L4.6 8.8H2z" fill="#1a1a18"/><path d="M10.4 5a3.4 3.4 0 0 1 0 4M12.2 3.2a6 6 0 0 1 0 7.6" fill="none" stroke="#1a1a18" stroke-width="1.1" stroke-linecap="round"/></svg>
@@ -3384,7 +3431,8 @@ def _open_wizard(ip: str = "", port: int = 0):
     """新手向导。窗口高一点，四步内容一屏放得下。"""
     ip = ip or lan_ip()
     port = port or PORT
-    return _open_window(f"http://{ip}:{port}/welcome", "560,780")
+    # 560×660：四步里最高的一步内容约 580px，留 30px 余量，不占满屏幕
+    return _open_window(f"http://{ip}:{port}/welcome", "560,660")
 
 
 # ---------------------------------------------------------------- 托盘宿主
@@ -3521,7 +3569,7 @@ def main():
         return
 
     print("=" * 52)
-    print(f"  iPhone ⇄ PC 互传服务 v{VERSION} 已启动")
+    print(f"  局域网互传服务 v{VERSION} 已启动")
     print("=" * 52)
     print(f"  手机浏览器打开:  http://{ip}:{PORT}/setup")
     print(f"  共享目录:        {BASE_DIR}")
@@ -3554,6 +3602,13 @@ def main():
     # 看过一次就写标记，之后开机自启不再打扰；想重看走托盘里的「?」。
     if not quiet and not restarting:
         if not os.path.exists(WELCOMED):
+            # 首次运行默认开自启：新用户最容易犯的错就是关机后忘了双击，
+            # 第二天以为软件坏了。想关就在面板里取消勾选。
+            if _COMPILED:
+                try:
+                    _TrayHost().set_autostart(True)
+                except Exception as exc:
+                    print(f"  开启自启失败: {exc}")
             threading.Timer(0.8, lambda: _open_wizard(ip, PORT)).start()
             try:
                 with open(WELCOMED, "w", encoding="utf-8") as f:
