@@ -3496,7 +3496,7 @@ def _uninstall_window(steps, data_dir) -> None:
     body = page.encode("utf-8")
 
     srv = _MiniServer(body)
-    _open_window("http://127.0.0.1:%d/" % srv.port, "520,560")
+    _open_window("http://127.0.0.1:%d/" % srv.port, "520,660")
     srv.wait(180)
 
 
