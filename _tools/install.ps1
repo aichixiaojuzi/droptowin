@@ -300,44 +300,40 @@ Say "==============================================" 'Green'
 Say (T "   安装完成" "   Installation complete") 'Green'
 Say "==============================================" 'Green'
 Write-Host ""
-Say (T "   手机访问地址（扫码，或手动输入）：" "   On your phone (scan, or type it in):")
+Say (T "   向导窗口马上会自己弹出来，跟着它走一遍就会用了" "   The guide opens in a moment - just follow it")
+Say (T "   手机和电脑要连同一个 Wi-Fi" "   Your phone and the PC must be on the same Wi-Fi")
+Write-Host ""
+Say (T "   万一没弹出来，把这个地址复制到浏览器打开：" "   If it does not appear, open this in your browser:") 'DarkGray'
 Say "   $setupUrl" 'Yellow'
 Write-Host ""
 
-# 控制台里画一个二维码：手机扫一下就打开，不用手抄 IP
-# 走 UTF-8 让 PowerShell 解出正确的字符，再由它用 Unicode 写进控制台，
-# 这样不管控制台代码页是 936 还是 65001 都不会乱码
-$oldEnc = [Console]::OutputEncoding
-try {
-    [Console]::OutputEncoding = [Text.Encoding]::UTF8
-    $env:DTW_QR_UTF8 = '1'
-    $pyc = $py -replace 'pythonw\.exe$', 'python.exe'
-    if (-not (Test-Path $pyc)) { $pyc = $py }
-    & $pyc (Join-Path $here 'droptowin.py') '--qr' $setupUrl
-}
-catch { }
-finally {
-    [Console]::OutputEncoding = $oldEnc
-    Remove-Item Env:\DTW_QR_UTF8 -ErrorAction SilentlyContinue
-}
-
-Write-Host ""
-Say (T "   那一页会带你走一遍：扫码连手机、认清右下角的托盘图标、手机上怎么传" "   That page walks you through: scanning with your phone, the tray icon, and how to send from the phone")
-Write-Host ""
-
 if (-not $DryRun) {
-    Say (T "   正在打开新手向导..." "   Opening the first-run guide ...") 'DarkGray'
-    $langQuery = ''
-    if ($Lang -eq 'en') { $langQuery = '?lang=en' }
-    $setupUrl = "http://${ip}:8899/welcome${langQuery}"
-    try {
-        Start-Process $setupUrl -ErrorAction Stop
+    # 等服务真的在听，再弹向导 —— 刚启动那一下可能还没绑上端口
+    $ready = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        try {
+            $c = New-Object Net.Sockets.TcpClient
+            $c.Connect('127.0.0.1', 8899)
+            $c.Close()
+            $ready = $true
+            break
+        } catch { Start-Sleep -Milliseconds 250 }
     }
-    catch {
-        # 有些机器的 http 协议关联坏了，Start-Process 会报"并行配置不正确"，退回 explorer
-        try { Start-Process explorer.exe $setupUrl -ErrorAction Stop }
-        catch {
-            Say (T "   自动打开浏览器失败，请手动在浏览器里输入上面的地址" "   Could not open the browser; please type the address manually") 'Yellow'
+    if ($ready) {
+        Say (T "   正在打开新手向导..." "   Opening the first-run guide ...") 'DarkGray'
+        # 用和 exe 双击时一样的方式开窗口（Edge app 模式），不丢给默认浏览器
+        $wizLang = ''
+        if ($Lang -eq 'en') { $wizLang = 'en' }
+        $wizArgs = @((Join-Path $here 'droptowin.py'), '--open-wizard')
+        if ($wizLang) { $wizArgs += $wizLang }
+        try {
+            Start-Process -FilePath $py -ArgumentList $wizArgs -WindowStyle Hidden -ErrorAction Stop
         }
+        catch {
+            Say (T "   打不开向导窗口，请手动在浏览器里输入上面的地址" "   Could not open the guide window; please open the address above manually") 'Yellow'
+        }
+    }
+    else {
+        Say (T "   服务没能在 10 秒内就绪，请双击 _tools\start.vbs 再试" "   The service did not come up within 10s - run _tools\start.vbs and retry") 'Yellow'
     }
 }

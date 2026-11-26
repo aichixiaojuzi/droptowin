@@ -2554,6 +2554,7 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
     --brand:#2f6bff;--ok:#1a9c50;--warn:#b4761a;--bad:#c0392b}
   *{box-sizing:border-box;min-width:0;max-width:100%}
   [hidden]{display:none !important}
+  body::-webkit-scrollbar{width:0;height:0}
   body{margin:0;padding:16px 20px 18px;background:var(--bg);color:var(--txt);
     font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
     -webkit-user-select:none;user-select:none;overflow-x:hidden;
@@ -3645,6 +3646,14 @@ def do_uninstall(dry: bool = False, ui: bool = True) -> int:
 def _open_window(url: str, size: str = "560,900") -> bool:
     """用 Edge/Chrome 的 app 模式开一个没有地址栏的窗口，看起来就像自己弹的。
     找不到浏览器就退回默认浏览器（会带地址栏，但至少能看）。"""
+    # 必须用独立的配置目录：Edge 已经有进程在跑时，新命令会被转发给那个进程，
+    # --window-size 直接被吞掉，窗口就是它自己的默认大小（实测 1050×804）。
+    # 换成独立 profile 后才会真正按我们给的尺寸开窗。
+    prof = os.path.join(os.environ.get("LOCALAPPDATA") or HERE, "DropToWin", "app-window")
+    try:
+        os.makedirs(prof, exist_ok=True)
+    except OSError:
+        prof = ""
     for exe in (
         os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), r"Microsoft\Edge\Application\msedge.exe"),
         os.path.join(os.environ.get("PROGRAMFILES", ""), r"Microsoft\Edge\Application\msedge.exe"),
@@ -3652,9 +3661,29 @@ def _open_window(url: str, size: str = "560,900") -> bool:
         os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), r"Google\Chrome\Application\chrome.exe"),
     ):
         if exe and os.path.isfile(exe):
+            args = [exe]
+            if prof:
+                # 全新 profile 第一次会弹 Edge 的欢迎页，压在向导窗口上面。
+                # 先用无头模式跑一次把它初始化掉，之后就不会再出现。
+                mark = os.path.join(prof, ".dtw_warm")
+                if not os.path.exists(mark):
+                    try:
+                        subprocess.run(
+                            [exe, "--headless=new", "--disable-gpu",
+                             "--user-data-dir=" + prof, "--no-first-run",
+                             "--virtual-time-budget=1200", "about:blank"],
+                            capture_output=True, timeout=40,
+                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                        with open(mark, "w", encoding="utf-8") as f:
+                            f.write("1")
+                    except Exception:
+                        pass
+                args += ["--user-data-dir=" + prof, "--no-first-run",
+                         "--no-default-browser-check"]
+            args += [f"--app={url}", f"--window-size={size}"]
             try:
                 subprocess.Popen(
-                    [exe, f"--app={url}", f"--window-size={size}"],
+                    args,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
                 return True
@@ -3672,12 +3701,19 @@ def _open_setup(ip: str, port: int):
     return _open_window(f"http://{ip}:{port}/setup")
 
 
-def _open_wizard(ip: str = "", port: int = 0):
-    """新手向导。窗口高一点，四步内容一屏放得下。"""
+def _open_wizard(ip: str = "", port: int = 0, lang: str = ""):
+    """新手向导。窗口大小按最长那一步定，四步都放得下、不出滚动条。"""
     ip = ip or lan_ip()
     port = port or PORT
-    # 560×580：四步里最高的一步内容 514px，加标题栏还在 580 内，不出现滚动条
-    return _open_window(f"http://{ip}:{port}/welcome", "560,580")
+    # 560×600：最长的一步（第 1 步带防火墙提示条）约 540px，加标题栏留有余量
+    # 带版本号：Edge 的 app 窗口会按地址记住上次的尺寸，--window-size 只在
+    # 「第一次见到这个地址」时生效。用固定的 /welcome 会一直恢复成一个被拖大的
+    # 旧窗口（用户就见过 1050×780 那种）。换版本就换身份，尺寸才归位。
+    url = f"http://{ip}:{port}/welcome"
+    if lang.lower().startswith("en"):
+        url += "?lang=en"
+    boot_log("打开向导：" + url)
+    return _open_window(url, "560,600")
 
 
 # ---------------------------------------------------------------- 托盘宿主
@@ -3885,8 +3921,12 @@ if __name__ == "__main__":
     # 给安装脚本用：python droptowin.py --qr "http://<ip>:8899/setup"
     if len(sys.argv) >= 3 and sys.argv[1] == "--qr":
         qr_print(sys.argv[2])
+    # 给安装脚本用：把新手向导弹成窗口（和 exe 双击时一致的形态）
+    if len(sys.argv) >= 2 and sys.argv[1] == "--open-wizard":
+        _open_wizard(lang=(sys.argv[2] if len(sys.argv) > 2 else ""))
     elif len(sys.argv) >= 2 and sys.argv[1] == "--uninstall":
-        sys.exit(do_uninstall(dry="--dry-run" in sys.argv))
+        sys.exit(do_uninstall(dry="--dry-run" in sys.argv,
+                              ui="--no-ui" not in sys.argv))
     # 排查「窗口复用不生效」用：列出资源管理器窗口和它们所在的文件夹
     elif len(sys.argv) >= 3 and sys.argv[1] == "--check-windows":
         folder = sys.argv[2]
