@@ -41,6 +41,7 @@ WM_UPDATE = WM_APP + 3        # 检查更新线程 -> UI 线程
 WM_DLPROG = WM_APP + 4        # 下载线程 -> UI 线程
 WM_DLDONE = WM_APP + 5
 WM_WAKE = WM_APP + 6          # 别的进程（或网页）要求把面板弹出来
+WM_NET = WM_APP + 7           # 防火墙状态变了，面板要增减那条提示
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
@@ -73,6 +74,7 @@ MF_SEPARATOR = 0x0800
 TPM_RIGHTBUTTON = 0x0002
 TPM_BOTTOMALIGN = 0x0020
 TPM_LEFTALIGN = 0x0000
+TPM_RETURNCMD = 0x0100   # 没这个，返回值不是菜单项 ID，点了等于没点
 
 SW_HIDE = 0
 SW_SHOWNA = 8
@@ -125,6 +127,9 @@ C_CHIP = (245, 245, 243)
 C_DIV = (239, 239, 237)
 C_HOVER = (245, 245, 243)
 C_PRESS = (226, 226, 222)
+C_WARN_BG = (253, 246, 232)
+C_WARN_BD = (240, 224, 190)
+C_WARN_TX = (146, 88, 12)
 C_RED = (163, 45, 45)
 C_GREEN = (99, 153, 34)
 C_AMBER = (186, 117, 23)
@@ -533,6 +538,14 @@ class Host:
         tray 会退回「用默认浏览器打开 /welcome」。"""
         return False
 
+    def net_ok(self):
+        """手机能不能从局域网访问到。None=不知道，True=能，False=被防火墙挡着。"""
+        return None
+
+    def fix_firewall(self):
+        """放行 TCP 端口。成功返回 True。"""
+        return False
+
     def probe(self):
         s = socket.socket()
         s.settimeout(1.5)
@@ -558,6 +571,7 @@ class Tray:
         self._started_at = time.time()
         self._hover = None
         self._pressed = None
+        self.net_ok = None      # None=还不知道 False=防火墙没放行
         self._hot = []
         self._copied_until = 0.0
         self._hidden_at = 0.0
@@ -697,6 +711,12 @@ class Tray:
         L["copy"] = (W - P(14) - P(42), y + P(4), W - P(14) - P(4), y + P(26))
         y += P(30) + P(12)
 
+        # 防火墙没放行 = 手机连不上，但面板上还是绿的（服务确实在跑）。
+        # 用户会以为坏了，所以这里给一条能点醒他、也能直接修的提示。
+        if self.net_ok is False:
+            L["fwrow"] = (P(12), y, W - P(12), y + P(27))
+            y += P(27) + P(11)
+
         q = P(74)
         L["qr"] = (P(14), y, P(14) + q, y + q)
         L["qrtext"] = (P(14) + q + P(12), y + P(12), W - P(14), y + q)
@@ -725,7 +745,7 @@ class Tray:
 
         # 命中区一次算好，画和点共用，不允许两处坐标各写一遍
         self._hot = [(k, L[k]) for k in ("copy", "b1", "b2", "b3", "chk",
-                                         "upd_btn", "help")
+                                         "upd_btn", "help", "fwrow")
                      if k in L]
         return L
 
@@ -803,6 +823,16 @@ class Tray:
             self._text(mem, "已复制" if copied else "复制", L["copy"], 11,
                        C_BLUE_DARK if copied else C_BLUE,
                        align=DT_RIGHT, weight=500)
+
+            # ---- 防火墙提示条
+            if "fwrow" in L:
+                fb = L["fwrow"]
+                pressed = self._pressed == "fwrow"
+                self._round(mem, fb, (243, 232, 208) if pressed else C_WARN_BG, 7,
+                            border=C_WARN_BD)
+                self._text(mem, "手机连不上？点这里修复防火墙",
+                           (fb[0] + self.P(9), fb[1], fb[2] - self.P(6), fb[3]),
+                           11, C_WARN_TX, weight=500)
 
             # ---- 二维码
             qb = L["qr"]
@@ -1023,6 +1053,7 @@ class Tray:
     # ---------------- 探测线程
 
     def _probe_loop(self):
+        n = 0
         while True:
             try:
                 ok = self.host.probe()
@@ -1037,6 +1068,17 @@ class Tray:
                     self._want = "down"
                 elif time.time() - self._started_at < 12:
                     self._want = "starting"
+            # 防火墙状态查一次要几百毫秒，别每 5 秒都查；每 6 轮（约 30 秒）一次
+            if n % 6 == 0 and hasattr(self.host, "net_ok"):
+                try:
+                    nk = self.host.net_ok()
+                except Exception:
+                    nk = None
+                if nk != self.net_ok:
+                    self.net_ok = nk
+                    if self.hwnd:
+                        user32.PostMessageW(self.hwnd, WM_NET, 0, 0)
+            n += 1
             if self.hwnd:
                 user32.PostMessageW(self.hwnd, WM_PROBE, 0, 0)
             time.sleep(5)
@@ -1148,8 +1190,9 @@ class Tray:
         pt = wt.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
         user32.SetForegroundWindow(self.hwnd)
-        cmd = user32.TrackPopupMenu(hmenu, TPM_LEFTALIGN | TPM_BOTTOMALIGN |
-                                    TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.hwnd, None)
+        cmd = user32.TrackPopupMenu(
+            hmenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x, pt.y, 0, self.hwnd, None)
         user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
         user32.DestroyMenu(hmenu)
         if cmd == 201:
@@ -1223,9 +1266,26 @@ class Tray:
                 self.host.set_autostart(not on)
             except Exception:
                 pass
+        elif key == "fwrow":
+            self._fix_firewall()
+            return
         elif key == "upd_btn":
             self.start_download()
         user32.InvalidateRect(self.hwnd, None, True)
+
+    def _fix_firewall(self):
+        """面板上那条「手机连不上」点了之后：提权放行 TCP 8899（专用+公用）。"""
+        try:
+            ok = bool(self.host.fix_firewall())
+        except Exception:
+            ok = False
+        self.net_ok = True if ok else False
+        self._apply_region()                    # 提示条要消失，面板得缩回去
+        self.balloon(
+            "防火墙已放行" if ok else "没修成功",
+            "手机现在可以访问了。" if ok else
+            "可能取消了管理员授权。也可以点右上角「?」进向导第 1 步重试。",
+            NIIF_INFO if ok else NIIF_WARNING)
 
     def _quit(self):
         try:
@@ -1262,6 +1322,11 @@ class Tray:
 
             if msg == WM_PROBE:
                 self.set_state(getattr(self, "_want", self.state))
+                return 0
+
+            if msg == WM_NET:
+                self._apply_region()
+                user32.InvalidateRect(self.hwnd, None, True)
                 return 0
 
             if msg == WM_WAKE:
