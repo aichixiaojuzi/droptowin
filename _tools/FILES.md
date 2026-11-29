@@ -10,19 +10,20 @@
 | `watchdog.py` | **守护进程 + 托盘宿主**：每 30 秒探测 8899 端口，服务挂了自动拉起；用 8897 端口做单实例锁，重复启动直接退出。托盘也活在这个进程里（它是唯一常驻的东西） |
 | `tray.py` | **托盘实现**（纯 ctypes，零第三方依赖）：状态图标（绿/黄/红）、左键面板（地址+二维码+收件箱/重启/退出+自启开关+最近接收）、右键菜单（向导/日志/检查更新/退出）。脚本版和 exe 版共用这一份 |
 | `start.vbs` | **手动启动入口**（双击无窗口）：自动在 `%LOCALAPPDATA%\Programs\Python`、`Program Files`、`C:\Python*` 里找最新的 `pythonw.exe`（找不到再退回 PATH），然后拉起 watchdog.py。文件保持纯 ASCII + CRLF 是刻意的——WSH 按 GBK 读 .vbs，混入中文会编译报错 |
-| `install.bat` | **安装入口**（双击）：调 install.ps1。支持 `install.bat -DryRun`（只看不动）和 `-Lang en/zh`（强制界面语言） |
-| `install.ps1` | **安装的实际逻辑**：建数据目录（收件箱/文本/发给我）、写 config、放行防火墙 TCP 8899、配开机自启、首次启动服务 |
+| `install.bat` | **安装入口**（双击）：找 Python 后调 `install.py`。不再提权、不调 PowerShell |
+| `install.py` | **安装的实际逻辑**：建 收件箱/文本、写 config、写 HKCU Run 自启、放行防火墙（一次 UAC，直接拉 netsh.exe）、启动服务 |
 | `allow-firewall.bat` | 单独放行防火墙（安装脚本失败时的备用）|
 | `enable-autostart.bat` | 免安装 exe 版用：在启动文件夹建快捷方式（可选） |
 | `disable-autostart.bat` | 免安装 exe 版用：删掉上面那个快捷方式 |
 | `uninstall.bat` | **卸载入口**（双击，自动请求管理员权限）：停服务 → 删自启 → 撤防火墙 → 问你要不要删数据 |
 
-## 配置（2 个）
+## 配置（3 个）
 
 | 文件 | 作用 |
 |---|---|
-| `config.json` | **本机配置**：数据目录 `base_dir`、端口 `port`、HEIC 转 JPG 开关、两条快捷指令的中英链接（`url` 中文页用 / `url_en` 英文页用）。含个人信息，**不进仓库**。改完需重启服务（启动时只读一次） |
-| `config.example.json` | **仓库里的配置模板**：新用户复制成 `config.json` 再改 |
+| `config.json` | **本机配置**（现在放 `logs\config.json`，随程序删除）：数据目录 `base_dir`、端口 `port`、`advertise_ip`、HEIC 转 JPG 开关、两条快捷指令的中英链接（`url` 中文页用 / `url_en` 英文页用）。含个人信息，**不进仓库**。改完需重启服务（启动时只读一次）。链接若还指向 `icloud.com/shortcuts`，启动时会被自动换成基准值；想锁死加 `"shortcuts_pin": true` |
+| `config.default.json` | **随包基准值**：安装时写一份到 `logs\config.json`（只写一次），同时原样放进程序目录（exe 是 `app\`，脚本版是 `_tools\`，每次安装覆盖）。程序启动时拿它把 config 里的旧 iCloud 链接换掉 —— 换链接只改这一个文件 |
+| `config.example.json` | **仓库里的配置模板**：新用户复制成 `..\logs\config.json` 再改 |
 
 ## 运行产物（4 个，删了会自动重建）
 

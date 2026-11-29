@@ -1,0 +1,21 @@
+{
+  "port": 8899,
+  "shortcuts": [
+    {
+      "name": "同步剪贴板",
+      "name_en": "Sync clipboard",
+      "url": "https://www.icloud.com/shortcuts/bc4cdd5229e04beb9ba0291516e071be",
+      "url_en": "https://www.icloud.com/shortcuts/9a6635c4bb5447ccb7c5eae480eff2d6",
+      "note": "双向同步剪贴板内容",
+      "note_en": "Two-way clipboard sync"
+    },
+    {
+      "name": "发到电脑",
+      "name_en": "Send to PC",
+      "url": "https://www.icloud.com/shortcuts/4115bcf27d4946a68d4600ef8ff883b3",
+      "url_en": "https://www.icloud.com/shortcuts/f6c51444f4b748f495b68002f0257757",
+      "note": "分享文件、照片到电脑（自动转 JPEG）",
+      "note_en": "Share files and photos to the PC (auto-convert to JPEG)"
+    }
+  ]
+}

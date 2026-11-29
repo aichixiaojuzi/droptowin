@@ -2,49 +2,39 @@
 setlocal
 title DropToWin Uninstall
 chcp 936 >nul 2>&1
-cd /d "%~dp0"
+set "HERE=%~dp0"
+cd /d "%HERE%"
 
 rem ============================================================
-rem  Removing the firewall rule needs administrator rights.
-rem  fltmc fails for normal users, succeeds for admins.
-rem  The "elevated" marker prevents an endless re-launch loop.
+rem  No elevation needed any more: 1.1.0 stops deleting the
+rem  firewall rule (it is harmless and gets reused on reinstall)
+rem  and kills processes with TerminateProcess instead of taskkill.
+rem  So this file must NOT ask for admin rights - that only added
+rem  a UAC prompt and a Huorong popup to every uninstall.
 rem
 rem  NOTE: keep this file pure ASCII. cmd.exe reads .bat in the
 rem  OEM codepage, so UTF-8 Chinese here would show up as garbage.
 rem  All user-facing Chinese lives in droptowin.py (--uninstall).
 rem ============================================================
 
-if /i "%~1"=="elevated" goto run
-
-fltmc >nul 2>&1
-if not errorlevel 1 goto run
-
-echo.
-echo    Administrator rights are needed to remove the firewall rule.
-echo    Requesting elevation ...
-echo.
-
-powershell -NoProfile -Command "try { Start-Process -FilePath '%~f0' -ArgumentList 'elevated' -Verb RunAs -ErrorAction Stop } catch { exit 1 }"
-
-if errorlevel 1 (
-    echo.
-    echo    Elevation was cancelled.
-    echo    Run this file again and click "Yes" on the UAC prompt.
-    echo.
-    timeout /t 6 >nul
-)
-exit /b
-
-rem ============================================================
-
 :run
-rem Remove the opt-in autostart shortcut if the user created one.
-if exist "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk" del /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk"
+rem Autostart is removed by the app itself (HKCU\...\Run + legacy .lnk/.vbs).
+rem Do NOT delete it here: the app used to report "no autostart, skipped"
+rem because this script had already deleted the file behind its back.
+
+set "ARGS="
+:argloop
+if "%~1"=="" goto argdone
+set "ARGS=%ARGS% %~1"
+shift
+goto argloop
+:argdone
 
 rem Packaged build: the exe carries everything, no Python needed.
-if exist "%~dp0DropToWin.exe" (
-    "%~dp0DropToWin.exe" --uninstall
-    goto done
+rem It shows its own result window, so don't leave a cmd window waiting here.
+if exist "%HERE%DropToWin.exe" (
+    "%HERE%DropToWin.exe" --uninstall%ARGS%
+    exit /b
 )
 
 rem Script build: look for python.exe next to the usual install spots.
@@ -63,11 +53,13 @@ if not defined PY (
     echo    Python was not found, and there is no DropToWin.exe next to this file.
     echo    Nothing else to undo - you can simply delete this whole folder.
     echo.
-    goto done
+    pause
+    exit /b
 )
 
-"%PY%" "%~dp0droptowin.py" --uninstall
-
-:done
-echo.
-pause
+rem Leave this folder before deleting it: Windows refuses to remove a directory
+rem that is some process's current directory, so staying in _tools would leave
+rem an empty _tools behind. HERE was captured before any shift.
+cd /d "%TEMP%"
+"%PY%" "%HERE%droptowin.py" --uninstall%ARGS%
+exit /b

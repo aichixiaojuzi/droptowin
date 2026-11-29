@@ -14,12 +14,15 @@
 """
 
 import ctypes
+import json
 import os
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import winreg
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,6 +31,39 @@ LOGFILE = os.path.join(HERE, "watchdog.log")
 STARTUP = os.path.join(os.environ.get("APPDATA", ""),
                        r"Microsoft\Windows\Start Menu\Programs\Startup")
 AUTOSTART_VBS = os.path.join(STARTUP, "DropToWin.vbs")
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "DropToWin"
+
+
+def _run_key_get():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            v, _ = winreg.QueryValueEx(k, RUN_VALUE)
+            return str(v or "")
+    except OSError:
+        return ""
+
+
+def _run_key_set(on):
+    """写/删 HKCU\\...\\Run —— 和 install.py、exe 版用的是同一个位置。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if on:
+                cmd = '"%s" "%s"' % (_pythonw(), os.path.join(HERE, "watchdog.py"))
+                winreg.SetValueEx(k, RUN_VALUE, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_VALUE)
+                except FileNotFoundError:
+                    pass
+        return True
+    except FileNotFoundError:
+        return True
+    except Exception as exc:                       # noqa: BLE001
+        log("写开机自启失败: %s" % exc)
+        return False
 
 SERVICE_PORT = 8899
 LOCK_PORT = 8897
@@ -173,18 +209,82 @@ def kill_pids(pids) -> int:
 
 # ------------------------------------------------------------------ 托盘宿主
 
+def _read_version() -> str:
+    """版本号只有一处：droptowin.py 的 VERSION。
+
+    以前这里也写了一份字面量，改版本得记得改两个文件 —— 漏了就会出现
+    "托盘报 1.0.3、服务是 1.0.4"，检查更新也跟着算错。
+    直接读文件而不是 import，免得为了一个字符串把整个服务模块拉起来。
+    """
+    try:
+        with open(TARGET, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VERSION = "):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "0.0.0"
+
+
 class TrayHost:
     """给 tray 用的宿主。属性名对不上 tray.Host 也没关系 —— 鸭子类型。"""
 
     port = SERVICE_PORT
-    version = "1.0.2"
+    version = _read_version()
     base_dir = os.path.dirname(HERE)
     inbox_dir = os.path.join(os.path.dirname(HERE), "收件箱")
     log_path = LOGFILE
-    title = "随手传"
+    title = "随手传 · DropToWin"
+
+    def __init__(self):
+        self._health = {}
+        self._health_ts = 0.0
 
     def probe(self):
         return port_open(SERVICE_PORT)
+
+    def _health_now(self, ttl=3.0):
+        """取服务里的健康数据，3 秒缓存 —— 面板一次要读好几个字段。"""
+        now = time.time()
+        if self._health and now - self._health_ts < ttl:
+            return self._health
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/api/health" % SERVICE_PORT, timeout=2) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            if isinstance(d, dict):
+                self._health = d
+                self._health_ts = now
+        except Exception:
+            pass
+        return self._health
+
+    def net_ok(self):
+        """手机能不能连上 = 问服务要防火墙结论。"""
+        return self._health_now().get("firewall")
+
+    def lan_ip(self):
+        """服务算好的通告地址（会避开 TUN 的 198.18.x）。"""
+        return self._health_now().get("ip") or ""
+
+    def phone_seen(self):
+        """这次运行里有没有手机成功访问过。"""
+        return bool(self._health_now().get("phone_seen"))
+
+    def fix_firewall(self):
+        """让服务去提权放行 —— 防火墙那套代码只写在一个地方，不复制第二份。"""
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:%d/api/allow-firewall" % SERVICE_PORT,
+                data=b"", method="POST")
+            with urllib.request.urlopen(req, timeout=60) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            self.fw_last_detail = d.get("detail") or ""
+            log("托盘修复防火墙：%s %s" % (d.get("ok"), d.get("detail")))
+            return bool(d.get("ok"))
+        except Exception as exc:                # noqa: BLE001
+            log("托盘修复防火墙失败: %s" % exc)
+            return False
 
     def note(self, msg):
         """托盘往这里写内部错误，落到 watchdog.log 里。"""
@@ -216,18 +316,47 @@ class TrayHost:
         return False
 
     def autostart_enabled(self):
-        return os.path.isfile(AUTOSTART_VBS)
+        """看 HKCU Run，而不是老版本的「启动」目录 .vbs。
+
+        install.py 写的是 Run；两边看同一个地方，勾选框才对得上。
+        """
+        if _run_key_get():
+            return True
+        if os.path.isfile(AUTOSTART_VBS):
+            # 老版本留下的 .vbs：搬成 Run，再删掉
+            if _run_key_set(True):
+                try:
+                    os.remove(AUTOSTART_VBS)
+                except OSError:
+                    pass
+                return True
+        return False
 
     def set_autostart(self, on):
-        try:
-            if on:
-                return _write_autostart_vbs()
-            if os.path.isfile(AUTOSTART_VBS):
+        ok = _run_key_set(bool(on))
+        if ok and os.path.isfile(AUTOSTART_VBS):
+            try:
                 os.remove(AUTOSTART_VBS)
-            log("已关闭开机自启")
+            except OSError:
+                pass
+        log("开机自启已开启" if on else "已关闭开机自启")
+        return ok
+
+    def open_wizard(self):
+        """弹配置向导 —— 走 app 窗口，别甩一个浏览器标签页出去。
+
+        调用 droptowin.py 的 --open-wizard，和 exe 版双击时打开的是同一个窗口。
+        返回 True 让 tray 知道已经处理了，它就不会再退回"用默认浏览器打开"。
+        """
+        try:
+            subprocess.Popen(
+                [_pythonw(), TARGET, "--open-wizard"],
+                cwd=HERE, stdin=subprocess.DEVNULL,
+                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+            log("托盘请求打开向导（app 窗口）")
             return True
-        except Exception as exc:               # noqa: BLE001
-            log(f"改自启失败: {exc}")
+        except Exception as exc:                # noqa: BLE001
+            log("打开向导失败: %s" % exc)
             return False
 
     def quit_all(self):
@@ -247,43 +376,6 @@ def _pythonw() -> str:
         if os.path.isfile(cand):
             return cand
     return exe
-
-
-def _write_autostart_vbs():
-    """写开机自启脚本。内容不能是 UTF-8（WSH 按 ANSI 读），
-    中文路径要靠 mbcs 编码才不会烂成乱码。
-
-    install.ps1 里那份更完整（带失败日志），这份是托盘开关用的精简版：
-    静默启动、失败重试 3 次、全程不弹窗。
-    """
-    py = _pythonw()
-    scr = os.path.join(HERE, "watchdog.py")
-    body = (
-        "' Auto-generated by DropToWin tray - delete this file to disable auto-start.\r\n"
-        "Dim sh, fso, py, scr, i\r\n"
-        "Set sh = CreateObject(\"WScript.Shell\")\r\n"
-        "Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n"
-        "py = \"%s\"\r\n"
-        "scr = \"%s\"\r\n"
-        "If Not fso.FileExists(scr) Then WScript.Quit 1\r\n"
-        "If Not fso.FileExists(py) Then py = \"pythonw.exe\"\r\n"
-        "WScript.Sleep 6000\r\n"
-        "For i = 1 To 3\r\n"
-        "  On Error Resume Next\r\n"
-        "  sh.Run \"\"\"\" & py & \"\"\"\" \"\"\"\" & scr & \"\"\"\"\", 0, False\r\n"
-        "  If Err.Number = 0 Then\r\n"
-        "    On Error GoTo 0\r\n"
-        "    WScript.Quit 0\r\n"
-        "  End If\r\n"
-        "  On Error GoTo 0\r\n"
-        "  WScript.Sleep 10000\r\n"
-        "Next\r\n"
-    ) % (py, scr)
-    os.makedirs(STARTUP, exist_ok=True)
-    with open(AUTOSTART_VBS, "wb") as f:
-        f.write(body.encode("mbcs", errors="replace"))
-    log("已开启开机自启")
-    return True
 
 
 # ------------------------------------------------------------------ 保活

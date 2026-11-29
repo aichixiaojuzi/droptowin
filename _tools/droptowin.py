@@ -14,7 +14,7 @@
 没装也能跑，只是对应功能自动关闭。Ctrl+C 停止。
 """
 
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 
 import base64
 import ctypes
@@ -27,10 +27,12 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -81,17 +83,91 @@ def _app_dir() -> str:
 
 
 HERE = _app_dir()
-# 数据目录 = 程序目录(_tools)的上一级。整个项目文件夹拷到任何位置都能直接跑，
-# 不用改代码。想自定义位置，就在同级放一个 config.json：{"base_dir": "D:\\xxx"}
-# 单个 exe 独立运行时没有 _tools 这一层，数据就放在 exe 旁边，别扔到盘的根目录去。
+
+
+def _exe_path() -> str:
+    """用户双击的那个 exe 的完整路径。
+
+    **这是打包后最容易踩的坑**：onefile 模式下 sys.executable 指向临时解压目录里的
+    python.exe（实测 %LOCALAPPDATA%\\DropToWin103\\python.exe），拿它写开机自启，
+    重启后路径就没了；拿它做"删掉自己"更是删错东西。
+    """
+    if not _COMPILED:
+        return os.path.abspath(__file__)
+    for env_key in ("NUITKA_ONEFILE_BINARY", "NUITKA_ONEFILE_TEMP_BINARY"):
+        cand = os.environ.get(env_key)
+        if cand and os.path.isfile(cand):
+            return os.path.abspath(cand)
+    arg0 = sys.argv[0]
+    if arg0 and arg0.lower().endswith(".exe") and os.path.isfile(arg0):
+        return os.path.abspath(arg0)
+    return os.path.abspath(sys.executable)
+
+
+def _self_pids() -> set:
+    """本进程 + 它的 onefile 启动器。杀进程时绝不能碰这两个，否则等于自杀。
+
+    Nuitka onefile 是"启动器 exe 拉起临时目录里的 python"两个进程，
+    而启动器的镜像路径就是用户目录下的 DropToWin.exe —— 按目录找进程时
+    一定会把自家启动器找出来。之前 taskkill /T 一杀，连自己一起死了，
+    表现就是"点卸载，什么都没发生"。"""
+    pids = {os.getpid()}
+    parent = os.environ.get("NUITKA_ONEFILE_PARENT") or ""
+    if parent.isdigit():
+        pids.add(int(parent))
+    if os.name == "nt":
+        try:
+            # 再往上找一层，防止父进程没写环境变量
+            import ctypes.wintypes as wt
+            k32 = ctypes.windll.kernel32
+            k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+            snap = k32.CreateToolhelp32Snapshot(0x2, 0)     # TH32CS_SNAPPROCESS
+            if snap and snap != wt.HANDLE(-1).value:
+                class PE32(ctypes.Structure):
+                    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+                                ("th32ProcessID", wt.DWORD),
+                                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                                ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                                ("th32ParentProcessID", wt.DWORD),
+                                ("pcPriClassBase", ctypes.c_long),
+                                ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260)]
+                pe = PE32()
+                pe.dwSize = ctypes.sizeof(PE32)
+                me = os.getpid()
+                if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                    while True:
+                        if pe.th32ProcessID == me:
+                            pids.add(int(pe.th32ParentProcessID))
+                            break
+                        if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                            break
+                k32.CloseHandle(snap)
+        except Exception:
+            pass
+    pids.discard(0)
+    return pids
+# 程序根目录 = 程序文件所在的地方（安装版是 {app}，脚本版是 _tools 的上一层）。
+# 日志和 config.json 固定放这里，卸载时随程序一起删 —— 之前日志跟着数据目录、
+# 配置留在 {app} 根，结果卸载后总剩点什么。
 if _COMPILED and os.path.basename(HERE).lower() != "_tools":
-    BASE_DIR = HERE
+    PROGRAM_ROOT = (os.path.dirname(HERE)
+                    if os.path.basename(HERE).lower() == "app" else HERE)
 else:
-    BASE_DIR = os.path.dirname(HERE)
+    PROGRAM_ROOT = os.path.dirname(HERE)
+
+# 数据目录（收件箱/文本）默认跟程序走，可被 config.json 的 base_dir 改到别处。
+BASE_DIR = PROGRAM_ROOT
 
 CFG = {}
 
-BOOT_LOG = os.path.join(HERE, "DropToWin-启动.log")
+LOG_DIR = os.path.join(PROGRAM_ROOT, "logs")
+try:
+    os.makedirs(LOG_DIR, exist_ok=True)
+except OSError:
+    LOG_DIR = tempfile.gettempdir()
+
+BOOT_LOG = os.path.join(LOG_DIR, "DropToWin-启动.log")
+CONFIG_PATH = os.path.join(LOG_DIR, "config.json")
 
 
 def boot_log(msg: str) -> None:
@@ -108,8 +184,52 @@ def boot_log(msg: str) -> None:
     except Exception:
         pass
 
+
+# ---------------------------------------------------------------- 起子进程
+#
+# 这里有个只会在"打包成 exe 且从资源管理器双击"时出现的坑：
+# 那种进程没有控制台，stdin 句柄是无效的（不是 NULL，是个坏值），
+# subprocess.run(capture_output=True) 会让子进程继承它 → CreateProcess 报
+# OSError(9, '句柄无效')。用 python.exe 跑永远复现不了，所以之前全测漏了。
+# 两个办法一起用：显式给子进程一个空设备当 stdin；用 STARTF_USESHOWWINDOW
+# 藏窗口，不再依赖 CREATE_NO_WINDOW（它解决不了句柄问题）。
+
+def _startupinfo():
+    try:
+        import subprocess as _sp
+        si = _sp.STARTUPINFO()
+        si.dwFlags |= _sp.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0                      # SW_HIDE
+        return si
+    except Exception:
+        return None
+
+
+def _spawn(args, timeout: float = 20, **kw):
+    """跑一个控制台程序，抓回输出。返回 CompletedProcess。"""
+    kw.setdefault("stdin", subprocess.DEVNULL)
+    si = _startupinfo()
+    if si is not None:
+        kw.setdefault("startupinfo", si)
+    return subprocess.run(args, capture_output=True, timeout=timeout, **kw)
+
+
+def _popen(args, **kw):
+    """起一个不需要收输出的后台程序（浏览器、资源管理器、控制面板）。
+
+    注意：这里**不能**设 STARTF_USESHOWWINDOW + SW_HIDE。实测过一次，explorer
+    收到隐藏指令后窗口根本不出现 —— 用户看到的就是"手机传完了，电脑没反应"。
+    只给一个空 stdin 就够了，那是为了躲开无控制台时的句柄问题。
+    """
+    kw.setdefault("stdin", subprocess.DEVNULL)
+    return subprocess.Popen(args, **kw)
+
+# 配置：新位置 logs\config.json；没有就读旧位置（程序目录\config.json），
+# 读到旧的就顺手搬到新位置，升级用户不用手动改。
+_LEGACY_CFG = os.path.join(HERE, "config.json")
+_cfg_path = CONFIG_PATH if os.path.isfile(CONFIG_PATH) else _LEGACY_CFG
+
 try:
-    _cfg_path = os.path.join(HERE, "config.json")
     if os.path.isfile(_cfg_path):
         with open(_cfg_path, "r", encoding="utf-8-sig") as _f:
             _cfg = json.load(_f)
@@ -119,15 +239,137 @@ try:
                 BASE_DIR = str(_cfg["base_dir"])
             if _cfg.get("port"):
                 PORT = int(_cfg["port"])
+            if _cfg_path != CONFIG_PATH:
+                try:
+                    with open(CONFIG_PATH, "w", encoding="utf-8") as _f:
+                        json.dump(CFG, _f, ensure_ascii=False, indent=2)
+                except OSError:
+                    pass
 except Exception:
     pass
 
+# ---------------------------------------------------------------- 快捷指令基准值
+#
+# 快捷指令是"产品内容"，不是用户设置：链接失效了必须能换，但 config.json 一旦落盘
+# 就再也不会被安装包覆盖（onlyifdoesntexist）。所以基准值单独放在程序目录：
+#   exe 版  {app}\app\config.default.json
+#   脚本版  _tools\config.default.json
+# 安装器每次覆盖这一份，启动时按下面的规则把 config.json 里的链接对齐过来。
+#
+# 只顶"还是产品给的链接"那种（指向 icloud.com/shortcuts 的），用户改成自己地址的不动；
+# 想彻底锁死自己的配置就写 {"shortcuts_pin": true}。
+_DEFAULTS_PATH = os.path.join(HERE, "config.default.json")
+
+
+def _is_icloud_shortcut(u) -> bool:
+    return isinstance(u, str) and bool(
+        re.match(r"https?://(www\.)?icloud\.com/shortcuts/", u.strip(), re.I))
+
+
+def _shortcuts_sync() -> None:
+    """把 config.json 的快捷指令链接对齐到随包基准值。只碰链接，别的字段一律不动。"""
+    if CFG.get("shortcuts_pin") is True:
+        return
+    try:
+        with open(_DEFAULTS_PATH, "r", encoding="utf-8-sig") as f:
+            base = json.load(f)
+    except Exception:                              # 没有基准文件就什么也不做
+        return
+    want = base.get("shortcuts") if isinstance(base, dict) else None
+    if not isinstance(want, list) or not want:
+        return
+
+    cur = CFG.get("shortcuts")
+    if not isinstance(cur, list) or not cur:
+        CFG["shortcuts"] = want
+        _shortcuts_flush("首次写入快捷指令")
+        return
+
+    changed = False
+    for d in want:
+        if not isinstance(d, dict):
+            continue
+        # 按中文名或英文名认人：改了一个名字的也还认得出，不会平白多出一条
+        hit = None
+        for it in cur:
+            if not isinstance(it, dict):
+                continue
+            if ((it.get("name") and it.get("name") == d.get("name")) or
+                    (it.get("name_en") and it.get("name_en") == d.get("name_en"))):
+                hit = it
+                break
+        if hit is None:                            # 新版加的条目，补回去
+            cur.append(dict(d))
+            changed = True
+            continue
+        for k in ("url", "url_en"):
+            old, new = hit.get(k), d.get(k)
+            if not new or old == new:
+                continue
+            if _is_icloud_shortcut(old):           # 还是产品给的链接 → 换成基准值
+                hit[k] = new
+                changed = True
+    if changed:
+        _shortcuts_flush("快捷指令链接已对齐到随包基准值")
+
+
+def _shortcuts_flush(reason: str) -> None:
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(CFG, f, ensure_ascii=False, indent=2)
+        boot_log(reason)
+    except OSError as exc:
+        boot_log("写 config.json 失败：%r" % (exc,))
+
+
+_shortcuts_sync()
+
+# 向导授权后要不要跑一次 netsh 确认规则存在（A/B 两种口径，测试期可切换）。
+# config.json: {"wizard_fwcheck": false} 或地址栏加 ?fwcheck=0
+FWCHECK = bool(CFG.get("wizard_fwcheck", True))
+
 INBOX_DIR = os.path.join(BASE_DIR, "收件箱")
 TEXT_DIR = os.path.join(BASE_DIR, "文本")
-SHARE_DIRS = [INBOX_DIR, TEXT_DIR, os.path.join(BASE_DIR, "发给我")]
+# 只有这两个目录会出现在手机上、也只有这两个会被创建。
+# 【发给我】已彻底移除：电脑→手机走"剪贴板里选中文件"这条路。
+SHARE_DIRS = [INBOX_DIR, TEXT_DIR]
+SHARE_NAMES = tuple(os.path.basename(d) for d in SHARE_DIRS)
 
-# 看过新手向导的标记。有它就不再自动弹向导，想重看走托盘的「?」。
-WELCOMED = os.path.join(BASE_DIR, ".welcomed")
+# 日志和配置已经固定在 PROGRAM_ROOT\logs（见文件开头），这里只留数据目录。
+# 看过新手向导的标记。放 logs 里随程序一起删，根目录不留隐藏文件。
+WELCOMED = os.path.join(LOG_DIR, ".welcomed")
+# 旧版本把它放在程序根目录：升级后搬进来，避免向导又弹一次
+_WELCOMED_OLD = os.path.join(PROGRAM_ROOT, ".welcomed")
+try:
+    if os.path.exists(_WELCOMED_OLD):
+        if os.path.exists(WELCOMED):
+            os.remove(_WELCOMED_OLD)
+        else:
+            os.replace(_WELCOMED_OLD, WELCOMED)
+except OSError:
+    pass
+
+
+def _mark_welcomed() -> None:
+    try:
+        with open(WELCOMED, "w", encoding="utf-8") as f:
+            f.write(datetime.datetime.now().isoformat(timespec="seconds"))
+    except OSError:
+        pass
+
+
+def _open_wizard_then_mark(ip: str, port: int) -> bool:
+    """开向导，**真的开出来了**才写「已看过」标记。
+
+    以前是先写标记再开窗：Edge 没起来（profile 被占、被杀软拦）时标记已经落了，
+    用户从此再也看不到向导 —— 这正是"有时候装了不弹"的来源。
+    """
+    if _open_wizard(ip, port):
+        _mark_welcomed()
+        return True
+    boot_log("向导窗口没打开，不写标记，下次还能弹")
+    return False
+
 
 for d in SHARE_DIRS:
     os.makedirs(d, exist_ok=True)
@@ -553,7 +795,7 @@ def human_size(n: int) -> str:
 
 # ---------------------------------------------------------------- 到达提醒
 
-LOG_PATH = os.path.join(HERE, "access.log")
+LOG_PATH = os.path.join(LOG_DIR, "access.log")
 
 
 def file_log(line: str):
@@ -861,6 +1103,57 @@ _USER32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 _USER32.GetWindowThreadProcessId.restype = ctypes.c_uint
 _KERNEL32.GetCurrentThreadId.restype = ctypes.c_uint
 
+# 找窗口用（向导抢前台）。64 位下句柄不声明会被截断。
+_USER32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+_USER32.IsWindowVisible.restype = ctypes.c_bool
+_USER32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+_USER32.GetWindowTextLengthW.restype = ctypes.c_int
+_USER32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+_USER32.GetWindowTextW.restype = ctypes.c_int
+_USER32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_USER32.EnumWindows.restype = ctypes.c_bool
+
+
+def _activate_window_titled(needle: str, timeout: float = 6.0) -> bool:
+    """等一个标题里含 needle 的可见窗口，然后抢到最前面。
+
+    为什么需要它：向导窗口是 msedge 进程开的，我们只 Popen 了一下，
+    没有任何激活动作；首次启动还要先跑一次 headless 预热，窗口出现得更晚，
+    Windows 的前台锁会把"后台服务拉起的窗口"直接压在后面。
+    """
+    end = time.time() + timeout
+    proto = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _scan():
+        hits = []
+
+        def _cb(hwnd, _lparam):
+            try:
+                if not _USER32.IsWindowVisible(hwnd):
+                    return True
+                n = _USER32.GetWindowTextLengthW(hwnd)
+                if n <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(n + 1)
+                _USER32.GetWindowTextW(hwnd, buf, n + 1)
+                if needle in buf.value:
+                    hits.append(hwnd)
+                    return False
+            except Exception:                      # noqa: BLE001
+                pass
+            return True
+
+        _USER32.EnumWindows(proto(_cb), 0)
+        return hits
+
+    while time.time() < end:
+        hits = _scan()
+        if hits:
+            _activate(hits[0])
+            return True
+        time.sleep(0.25)
+    return False
+
 _reveal_lock = threading.Lock()
 
 
@@ -915,6 +1208,22 @@ def _select_in(hwnd: int, doc, win, name: str):
             pass
 
 
+def _open_folder(folder: str) -> bool:
+    """打开一个文件夹窗口（卸载结果窗口的「打开文件夹」用它）。"""
+    if not folder or not os.path.isdir(folder):
+        folder = BASE_DIR
+    try:
+        os.startfile(folder)
+        return True
+    except Exception:
+        pass
+    try:
+        _popen(["explorer", folder])
+        return True
+    except Exception:
+        return False
+
+
 def _reveal(path: str):
     """让用户看到新文件：收件箱没开就开一个，已经开着就选中新文件并提到前台。"""
     if not os.path.exists(path):
@@ -944,10 +1253,7 @@ def _reveal(path: str):
 
         file_log(f"    .. 没有已开窗口，新开并定位 {name}")
         try:
-            subprocess.Popen(
-                f'explorer /select,"{path}"',
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
+            _popen(f'explorer /select,"{path}"')
         except Exception as exc:
             file_log(f"    .. 打开资源管理器失败（{exc}）")
             return
@@ -1417,6 +1723,8 @@ def render_wizard_page(ip: str, port: int) -> str:
     page = page.replace(
         "{{MQR}}", qr_svg(f"http://{ip}:{port}", scale=4, quiet=2))
     page = page.replace(
+        "{{MQR1}}", qr_svg(f"http://{ip}:{port}", scale=3, quiet=2))
+    page = page.replace(
         "{{PQR}}", qr_svg(f"http://{ip}:{port}", scale=2, quiet=1))
     page = page.replace("{{WVER}}", "v" + VERSION)
     page = page.replace("{{ADDRSHORT}}", f"{ip}:{port}")
@@ -1424,104 +1732,471 @@ def render_wizard_page(ip: str, port: int) -> str:
     return page.replace("{{IP}}", ip).replace("{{PORT}}", str(port))
 
 
-def lan_ip() -> str:
+def _pythonw() -> str:
+    """无窗口的 python 解释器。脚本版重启服务用它拉起 watchdog。"""
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "python.exe":
+        cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.isfile(cand):
+            return cand
+    return exe
+
+
+def do_restart() -> int:
+    """「重启服务.vbs」的后台逻辑：停掉旧进程，再把 watchdog 拉起来。
+
+    逻辑放在 Python 里而不是 VBS 里，因为 VBS 没法测也没法留日志；
+    这里每一步都能写进 启动.log。
+    """
+    boot_log("重启服务：开始")
+    victims = set(_pids_on_port(PORT)) | set(_pids_on_port(8897))
+    victims.discard(os.getpid())
+    for pid in sorted(victims):
+        # 不用 taskkill：火绒会把它当"程序调用系统进程"拦下来
+        _terminate_pid(pid)
+    boot_log("重启服务：结束了 %d 个旧进程" % len(victims))
+    if victims:
+        time.sleep(1.2)                    # 等端口真的松开
+
+    wd = os.path.join(HERE, "watchdog.py")
+    if not os.path.isfile(wd):
+        boot_log("重启服务：找不到 watchdog.py（%s）" % wd)
+        return 1
+    try:
+        _popen([_pythonw(), wd], cwd=HERE,
+               creationflags=(subprocess.DETACHED_PROCESS
+                              | subprocess.CREATE_NEW_PROCESS_GROUP))
+        boot_log("重启服务：watchdog 已拉起")
+    except Exception as exc:                # noqa: BLE001
+        boot_log("重启服务：拉起失败 %r" % (exc,))
+        return 1
+    return 0
+
+
+_IP_CACHE = {"t": 0.0, "ips": []}
+
+
+def _ipconfig_ipv4s() -> list:
+    """兜底：从 ipconfig 里抠 IPv4。
+
+    只在 getaddrinfo 拿不到可用地址时才调用（典型场景就是 Clash TUN 把默认路由
+    抢走、主机名只解析出 198.18.0.1）。ipconfig 是系统自带只读命令。
+    """
+    try:
+        r = _spawn(["ipconfig"], timeout=6, text=True,
+                   encoding="mbcs", errors="replace")
+        return re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", r.stdout or "")
+    except Exception:
+        return []
+
+
+def _ip_ok(ip: str) -> bool:
+    if not ip:
+        return False
+    if ip.startswith(("127.", "169.254.", "0.", "255.")):
+        return False
+    if ip.startswith(("198.18.", "198.19.")):
+        return False          # Clash TUN 的 fake-ip 段，手机根本到不了
+    if ip.startswith("100."):
+        try:
+            if 64 <= int(ip.split(".")[1]) <= 127:
+                return False  # CGNAT / Tailscale
+        except Exception:
+            pass
+    return True
+
+
+def _ip_rank(ip: str) -> int:
+    if ip.startswith("192.168."):
+        return 0
+    if ip.startswith("10."):
+        return 1
+    if ip.startswith("172."):
+        try:
+            if 16 <= int(ip.split(".")[1]) <= 31:
+                return 2
+        except Exception:
+            pass
+    return 3
+
+
+def _local_ipv4s() -> list:
+    """本机所有 IPv4（含 TUN），10 秒缓存。"""
+    now = time.time()
+    if _IP_CACHE["ips"] and now - _IP_CACHE["t"] < 10:
+        return list(_IP_CACHE["ips"])
+    out = []
+
+    def add(ip):
+        if ip and ip not in out:
+            out.append(ip)
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except Exception:
+        pass
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
+        add(s.getsockname()[0])
         s.close()
-        return ip
-    except Exception:
-        return "127.0.0.1"
-
-
-def lan_ips() -> list:
-    """所有可能的局域网地址。
-    开了 VPN、装了虚拟机的人往往有多张网卡，lan_ip() 可能挑错那张 ——
-    向导需要把候选都列出来，否则用户扫了码打不开会以为是软件坏了。
-    """
-    out = [lan_ip()]
-    try:
-        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
-            if ip.startswith(("127.", "169.254.")):
-                continue
-            if ip not in out:
-                out.append(ip)
     except Exception:
         pass
+    # 一个可用地址都没有（TUN 把默认路由抢走）→ 再问 ipconfig
+    if not any(_ip_ok(ip) for ip in out):
+        for ip in _ipconfig_ipv4s():
+            add(ip)
+    _IP_CACHE["t"], _IP_CACHE["ips"] = now, list(out)
     return out
 
 
-_FW_CACHE = {"t": 0.0, "v": None}
+def _advertise_ip() -> str:
+    fixed = str((CFG or {}).get("advertise_ip") or "").strip()
+    ips = _local_ipv4s()
+    if fixed and fixed in ips:
+        return fixed
+    cands = [ip for ip in ips if _ip_ok(ip)]
+    if not cands:
+        cands = [ip for ip in ips if ip and not ip.startswith("127.")] or ["127.0.0.1"]
+    # 同一优先级里保留 getaddrinfo 的顺序（默认网卡通常排前面）
+    return sorted(cands, key=lambda ip: (_ip_rank(ip), ips.index(ip)))[0]
+
+
+def lan_ip() -> str:
+    """给手机用的地址：排除 TUN/APIPA，优先 192.168 > 10 > 172.16-31。
+
+    config.json 里写 {"advertise_ip": "192.168.1.10"} 可强制指定。
+    """
+    return _advertise_ip()
+
+
+def lan_ips() -> list:
+    """本机所有 IPv4，通告地址排第一。
+
+    两处用途：向导里列候选；_note_client() 排除「本机自己」的请求。
+    所以这里**不能**过滤掉 198.18.0.1 —— 它也是本机地址。
+    """
+    ips = _local_ipv4s()
+    adv = _advertise_ip()
+    out = [adv] if adv else []
+    for ip in ips:
+        if ip not in out:
+            out.append(ip)
+    return out
+
+
+# ---------------------------------------------------------------- 防火墙
+#
+# 1.0.4 的做法是「后台每 30 秒跑一轮 netsh」—— 那是火绒反复弹窗的唯一来源：
+# 每轮 2~3 个 netsh 子进程，一天上千次。而规则是**按端口**持久化的，
+# 建一次就一直有效，根本没有"每 30 秒确认一遍"的必要。
+#
+# 1.1.0 改成三句话：
+#   ① 启动不探测，只读 config.json 里上次的结论；
+#   ② 用户点「授权放行」才跑一次 netsh（一次 UAC、一次火绒，之后不再问）；
+#   ③ 手机只要成功访问过一次，就等于防火墙通了 —— 这比 netsh 更可信，
+#      而且零成本、零弹窗。见 Handler._note_client()。
+
+FW_RULE = "DropToWin-%d" % PORT
+FW_RULE_OLD = "iPhoneBridge-%d" % PORT   # 旧版本留下的名字，两个都要认
+# 执行用的命令不加引号：要塞进 cmd /c 里，引号会把参数切断
+FW_DELETE = "netsh advfirewall firewall delete rule name=" + FW_RULE
+FW_ADD = ("netsh advfirewall firewall add rule name=%s dir=in action=allow "
+          "protocol=TCP localport=%d profile=private,domain" % (FW_RULE, PORT))
+
+# state: True=确认通（手机访问过 / 配置里记着）；False=确认不通；None=还没验证
+_FW = {"state": None, "detail": "还没验证过（不影响使用）", "ts": 0.0,
+       "how": "", "phone_ip": ""}
+_FW_LOCK = threading.Lock()
 
 
 def firewall_state(force: bool = False):
-    """True=当前网络类型已被放行；False=没放行；None=查不出来。
+    """只读内存，毫秒返回。force 参数保留兼容，但**不会**触发任何探测。"""
+    return _FW["state"]
 
-    必须按「当前网络的类型」判断，不能只看规则在不在：Windows 那个安全提示
-    默认勾「公用」，可这台机器要是在「专用」网络下，规则建了也白建 ——
-    手机照样打不开。用户就是踩的这个坑。
+
+def firewall_detail() -> str:
+    """没验证 / 没放行时的具体原因，给界面显示用。"""
+    return _FW["detail"]
+
+
+def _cfg_save() -> bool:
+    """把 CFG 写回 config.json。防火墙结论要落盘，重启后才不用再问一次。"""
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(CFG, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception as exc:                       # noqa: BLE001
+        boot_log("写 config.json 失败：%r" % (exc,))
+        return False
+
+
+def _fw_remember(ok: bool, how: str, detail: str = "") -> None:
+    """记下结论：内存 + config.json。"""
+    with _FW_LOCK:
+        _FW["state"] = bool(ok)
+        _FW["ts"] = time.time()
+        _FW["how"] = how
+        _FW["detail"] = detail or ("已放行（%s）" % how if ok else "没放行")
+        CFG["fw"] = {"rule_ok": bool(ok), "checked_at": int(time.time()), "how": how}
+        # phone_ip 故意不落盘：它只代表"这次运行有没有手机连过"，
+        # 重启后应该重新等手机，而不是一直显示"已连"。
+    _cfg_save()
+
+
+def _fw_init() -> None:
+    """启动时只读配置，**不碰 netsh**。"""
+    fw = CFG.get("fw") or {}
+    _FW["how"] = str(fw.get("how") or "")
+    _FW["phone_ip"] = ""
+    if fw.get("rule_ok"):
+        _FW["state"] = True
+        _FW["detail"] = "上次已确认放行；等手机连一次"
+    else:
+        _FW["state"] = None
+        _FW["detail"] = "还没验证过；手机连不上时点「授权放行」"
+
+
+# netsh 的输出是本地化文本，中英文两套字段名都得认 —— 换语言就换关键字，
+# 硬编码中文是上一个版本的隐患（那版还依赖 PowerShell，直接崩了）。
+_NETSH_KEYS = (
+    ("rule_name", ("规则名称", "Rule Name")),
+    ("enabled", ("已启用", "Enabled")),
+    ("direction", ("方向", "Direction")),
+    ("profiles", ("配置文件", "Profiles")),
+    ("protocol", ("协议", "Protocol")),
+    ("localport", ("本地端口", "LocalPort")),
+    ("action", ("操作", "Action")),
+)
+
+
+def _split_kv(line: str):
+    for sep in ("：", ":"):
+        if sep in line:
+            k, v = line.split(sep, 1)
+            return k.strip(), v.strip()
+    return None
+
+
+def _parse_netsh_rules(text: str):
+    """`netsh advfirewall firewall show rule ... verbose` → 每条规则一个 dict。
+
+    同一个名字可能有多条（老版本每点一次放行就加一条，从不去重），全都要收。
     """
-    now = time.time()
-    if not force and now - _FW_CACHE["t"] < 30:
-        return _FW_CACHE["v"]
-    v = _probe_firewall()
-    _FW_CACHE["t"], _FW_CACHE["v"] = now, v
-    return v
+    rules, cur = [], {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("-"):
+            continue
+        kv = _split_kv(line)
+        if not kv:
+            continue
+        k, v = kv
+        for key, names in _NETSH_KEYS:
+            if k in names:
+                if key == "rule_name" and cur:
+                    rules.append(cur)
+                    cur = {}
+                cur[key] = v
+                break
+    if cur:
+        rules.append(cur)
+    return rules
+
+
+def _firewall_all_off():
+    """三个配置档是不是全都关着。全关 = 不会有任何拦截，规则可有可无。
+
+    注意 `show currentprofile` 会把专用和公用**都**列出来（实测），根本分不清
+    哪个是当前网络，所以不能拿它判断"当前网络类型"。只有这个"是否全关"的问
+    题能可靠回答：看 allprofiles 里每段的「状态」。
+    """
+    try:
+        r = _spawn(["netsh", "advfirewall", "show", "allprofiles"], timeout=8)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    states = []
+    for line in (r.stdout or b"").decode("mbcs", "replace").splitlines():
+        # 这张表是空格对齐的，不是 "键: 值"
+        parts = re.split(r"\s{2,}", line.strip())
+        if len(parts) >= 2 and parts[0] in ("状态", "State"):
+            states.append(parts[1].strip().lower())
+    if not states:
+        return None
+    return all(s in ("禁用", "off", "否", "no", "false") for s in states)
+
+
+def _rule_ok(rule):
+    """这条规则算不算"放行 8899 的入站允许规则"。返回 (ok, 原因, 配置文件)。"""
+    prof = str(rule.get("profiles", "")).strip()
+    if str(rule.get("enabled", "")).strip().lower() not in ("是", "yes", "true", "启用"):
+        return False, "没启用", prof
+    if str(rule.get("direction", "")).strip().lower() not in ("入", "in", "inbound"):
+        return False, "不是入站", prof
+    if str(rule.get("action", "")).strip().lower() not in ("允许", "allow"):
+        return False, "不是允许", prof
+    ports = str(rule.get("localport", ""))
+    if not (str(PORT) in ports or "任何" in ports or ports.strip().lower() == "any"):
+        return False, "端口不是 8899", prof
+    return True, "", prof
+
+
+def _covers_all(prof: str) -> bool:
+    p = prof.lower()
+    if "任何" in prof or "any" in p:
+        return True
+    return all(k in prof for k in ("域", "专用", "公用"))
 
 
 def _probe_firewall():
-    ps = (
-        "$cat='';"
-        "try{$cat=[string](Get-NetConnectionProfile|Select-Object -First 1).NetworkCategory}catch{};"
-        "$want=@{'Domain'=1;'Private'=2;'Public'=4};$flag=$want[$cat];$ok=$false;"
-        "if($flag){"
-        "$rules=Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True "
-        "-ErrorAction SilentlyContinue|Where-Object{"
-        "$_.DisplayName -like '*DropToWin*' -or $_.DisplayName -like '*iPhoneBridge*'};"
-        "foreach($r in $rules){if(([int]$r.Profile) -band $flag){$ok=$true;break}}};"
-        "'{0}|{1}' -f $cat,$ok"
-    )
-    try:
-        r = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-            capture_output=True, timeout=12, creationflags=0x08000000)
-        out = (r.stdout or b"").decode("mbcs", "replace").strip()
-        if "|" in out:
-            return out.rsplit("|", 1)[1].strip().lower() == "true"
-    except Exception:
-        pass
-    # PowerShell 不可用就退回只认规则名：宁可误报「已放行」，也别卡着不动
-    for name in ("DropToWin-8899", "iPhoneBridge-8899"):
+    """只看 netsh：规则在不在、是不是真的放行了 8899。"""
+    rules, errs = [], []
+    for name in (FW_RULE, FW_RULE_OLD):
         try:
-            r = subprocess.run(
-                ["netsh", "advfirewall", "firewall", "show", "rule", "name=" + name],
-                capture_output=True, timeout=8, creationflags=0x08000000)
-        except Exception:
-            return None
+            r = _spawn(["netsh", "advfirewall", "firewall", "show",
+                        "rule", "name=" + name, "verbose"], timeout=8)
+        except subprocess.TimeoutExpired:
+            errs.append("netsh 超时")
+            continue
+        except Exception as exc:                   # noqa: BLE001
+            errs.append("netsh 起不来：%r" % (exc,))
+            continue
         if r.returncode == 0:
-            return True
-    return False
+            rules.extend(_parse_netsh_rules((r.stdout or b"").decode("mbcs", "replace")))
+
+    if errs and not rules:
+        return None, "；".join(errs)[:160]
+
+    usable, why_not = [], ""
+    for rule in rules:
+        ok, why, prof = _rule_ok(rule)
+        if ok:
+            usable.append(prof)
+        elif not why_not:
+            why_not = why
+
+    if usable:
+        if any(_covers_all(p) for p in usable):
+            return True, "已放行 8899（域、专用、公用 都放行）"
+        prof = usable[0] or "未知"
+        return None, ("规则只覆盖「%s」，当前网络类型读不出来；"
+                      "如果手机连不上，点「授权放行」加一条全放行的" % prof)
+
+    if rules:
+        return False, "有 %d 条规则但没生效：%s" % (len(rules), why_not or "不匹配")
+
+    if _firewall_all_off() is True:
+        return True, "Windows 防火墙整体是关的，不会被拦"
+
+    return False, "没有 %s 放行规则，手机大概率连不上" % FW_RULE
 
 
-def allow_firewall() -> bool:
-    """放行 8899。profile=any：专用和公用一起放行，不再看 Windows 弹窗的脸色。"""
-    if firewall_state(force=True) is True:
-        return True
-    args = ('advfirewall firewall add rule name="DropToWin-8899" '
-            'dir=in action=allow protocol=TCP localport=%d profile=any' % PORT)
+def _is_admin() -> bool:
     try:
-        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "netsh", args, None, 0)
-        if int(rc) <= 32:
-            return False
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
-    # 提权进程是异步的，等它落地再复查，别骗自己
-    for _ in range(14):
-        time.sleep(0.4)
-        if firewall_state(force=True) is True:
-            return True
-    return False
+
+
+MANUAL_STEPS = ("按 Win+X → 选「终端(管理员)」→ 粘贴命令回车 → 回到这里点右上角重试")
+
+
+def _fwdrop_run():
+    """删掉 8899 的防火墙规则，返回 (ok, detail)。
+
+    D2 卸载专用：删规则必须管理员，所以非管理员时直接拉起 netsh.exe（一次 UAC）。
+    用 netsh -f 脚本文件，两条命令一次执行，只弹一次授权。
+    """
+    script = os.path.join(tempfile.gettempdir(), "dtw_fwdrop.txt")
+    try:
+        with open(script, "w", encoding="mbcs", errors="replace", newline="") as f:
+            for name in (FW_RULE, FW_RULE_OLD):
+                f.write("advfirewall firewall delete rule name=%s\r\n" % name)
+    except OSError as exc:                         # noqa: BLE001
+        return False, "写临时脚本失败：%r" % (exc,)
+
+    if _is_admin():
+        try:
+            r = _spawn(["netsh", "-f", script], timeout=25)
+            return r.returncode == 0, "netsh rc=%d" % r.returncode
+        except Exception as exc:                   # noqa: BLE001
+            return False, "netsh 起不来：%r" % (exc,)
+
+    try:
+        rc = int(ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", "netsh.exe", '-f "%s"' % script, None, 0))
+    except Exception as exc:                       # noqa: BLE001
+        return False, "调不起管理员权限：%r" % (exc,)
+    if rc == 1223:
+        return False, "你取消了管理员授权，规则没删"
+    if rc <= 32:
+        return False, "提权被拒（%d）" % rc
+    return True, "已提交删除（UAC 已通过）"
+
+
+def do_fwdrop() -> int:
+    """`--fwdrop`：只删防火墙规则，别的不动。给"彻底清理"工具调用。"""
+    ok, detail = _fwdrop_run()
+    boot_log("--fwdrop：%s（%s）" % ("成功" if ok else "失败", detail))
+    return 0 if ok else 1
+
+
+def do_cleanup_autostart() -> int:
+    """`--cleanup-autostart`：卸载时删 HKCU Run + 旧版「启动」目录文件。
+
+    不能并进 `--stop`：升级时也会调 `--stop`，那会把用户的自启顺手删掉。
+    """
+    ok = _run_key_set(False)
+    _drop_legacy_autostart()
+    boot_log("--cleanup-autostart：%s" % ("成功" if ok else "失败"))
+    return 0 if ok else 1
+
+
+def allow_firewall():
+    """用户点了「授权放行」才走这里：一次提权、一条命令，不再反复探测。
+
+    先删同名规则再建：netsh 的 add 不去重，点几次就攒几条。
+    返回 (ok, detail, hint)。ok=True 只代表"命令提交成功"，
+    真正的确认交给手机 —— 它一访问，_note_client() 就把状态记成已放行。
+    """
+    cmds = FW_DELETE + " & " + FW_ADD
+    if _is_admin():
+        try:
+            r = _spawn(["cmd.exe", "/c", cmds], timeout=25)
+            err = (r.stderr or b"").decode("mbcs", "replace").strip()
+            if r.returncode != 0:
+                return (False, "netsh 报错（%d）：%s" % (r.returncode, err[:110]),
+                        MANUAL_STEPS)
+        except subprocess.TimeoutExpired:
+            return False, "netsh 卡住了（25 秒没返回）", MANUAL_STEPS
+        except Exception as exc:                   # noqa: BLE001
+            return False, "netsh 起不来：%r" % (exc,), MANUAL_STEPS
+        _fw_remember(True, "user_allow", "已放行 8899（管理员命令执行成功）")
+        return True, "已放行 8899", ""
+
+    try:
+        rc = int(ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", "cmd.exe", "/c " + cmds, None, 0))
+    except Exception as exc:                       # noqa: BLE001
+        return False, "调不起管理员权限：%r" % (exc,), MANUAL_STEPS
+    if rc == 1223:
+        return (False, "你取消了管理员授权（UAC 点了「否」），规则没建成",
+                "再点一次「授权放行」，这次点「是」")
+    if rc <= 32:
+        return (False, "提权被拒（返回 %d），多半是安全软件拦了" % rc,
+                MANUAL_STEPS)
+
+    # 提权进程是异步的。这里**故意不去 netsh 复查** —— 复查又是一轮子进程，
+    # 火绒会再问一次。状态先记成"待确认"，手机一连上就自动变绿。
+    with _FW_LOCK:
+        _FW["state"] = None
+        _FW["detail"] = "已提交放行命令，等手机访问确认"
+    return (True, "已提交放行命令，请用手机打开页面确认",
+            "手机能打开就说明成功，状态会自动变成「已放行」")
+
 
 # ---------------------------------------------------------------- 页面
 
@@ -1759,8 +2434,7 @@ var T = {
   scrollHint:   {zh: "上滑查看更多", en: "Swipe up for more"},
 
   fInbox:  {zh: "收件箱", en: "Inbox"},
-  fText:   {zh: "文本", en: "Text clips"},
-  fToPhone:{zh: "发给我", en: "For my phone"}
+  fText:   {zh: "文本", en: "Text clips"}
 };
 
 var LANG = "zh";
@@ -2006,7 +2680,6 @@ function escapeHtml(s){
 function folderLabel(name){
   if (name === "收件箱") return t("fInbox");
   if (name === "文本")   return t("fText");
-  if (name === "发给我") return t("fToPhone");
   return name;
 }
 
@@ -2067,7 +2740,7 @@ SETUP_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>安装完成 · 随手传</title>
+<title>安装完成 · 随手传 · DropToWin</title>
 <link rel="icon" href="/favicon.ico">
 <style>
   :root{--bg:#f6f7f9;--card:#fff;--line:#e6e8ec;--txt:#1a1c20;--sub:#777d87;--brand:#2f6bff}
@@ -2285,7 +2958,7 @@ SETUP_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="tip" data-i18n="tip">
-    <b>两种方式互不影响，可以都用。</b>手机打不开网页时，先确认连的是同一个 Wi-Fi，再检查电脑上的服务（双击 <code>_tools\start.vbs</code>）。
+    <b>两种方式互不影响，可以都用。</b>手机打不开网页时，先确认连的是同一个 Wi-Fi，再检查电脑上的服务（脚本版双击 <code>重启服务.vbs</code>，安装版点托盘面板的「重启服务」）。
   </div>
 
   <div class="celebrate">
@@ -2335,7 +3008,7 @@ SETUP_PAGE = r"""<!DOCTYPE html>
   <div data-k="g4r2">Scroll to the bottom and tap <em>Edit Actions</em><span class="arrow">&rarr;</span>find <em>Send to PC</em></div>
   <div data-k="g4r3">Tap the green <span class="plus">+</span><span class="arrow">&rarr;</span>tap <em>Done</em></div>
   <div data-k="g4n">Next time &ldquo;Send to PC&rdquo; sits on the first screen &mdash; no more scrolling.</div>
-  <div data-k="tip"><b>The two ways are independent &mdash; use either or both.</b> If the phone cannot open the page, make sure it is on the same Wi-Fi, then check the service on the PC (double-click <code>_tools\start.vbs</code>).</div>
+  <div data-k="tip"><b>The two ways are independent &mdash; use either or both.</b> If the phone cannot open the page, make sure it is on the same Wi-Fi, then check the service on the PC (script build: double-click <code>重启服务.vbs</code>; exe build: Restart service in the tray panel).</div>
   <div data-k="cdone">All done</div>
   <div data-k="cdonep">Try sending a file or photo</div>
   <div data-k="scrollHint">Swipe up for more</div>
@@ -2372,7 +3045,7 @@ function applyLang(lang, persist){
       : pair[1];
   });
   document.documentElement.lang = (lang === 'en') ? 'en' : 'zh-CN';
-  document.title = (lang === 'en') ? 'Setup complete - DropToWin' : '安装完成 · 随手传';
+  document.title = (lang === 'en') ? 'Setup complete - DropToWin' : '安装完成 · 随手传 · DropToWin';
   // 快捷指令按钮：中文页面指中文版指令，英文页面指英文版指令
   document.querySelectorAll('a[data-href-en]').forEach(function(a){
     a.href = (lang === 'en')
@@ -2547,7 +3220,7 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>第一次使用 · 随手传</title>
+<title>随手传 · DropToWin · 配置向导</title>
 <link rel="icon" href="/favicon.ico">
 <style>
   :root{--bg:#f6f7f9;--card:#fff;--line:#e6e8ec;--txt:#1a1c20;--sub:#777d87;
@@ -2557,12 +3230,12 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
   body::-webkit-scrollbar{width:0;height:0}
   body{margin:0;padding:16px 20px 18px;background:var(--bg);color:var(--txt);
     font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
-    -webkit-user-select:none;user-select:none;overflow-x:hidden;
-    display:flex;justify-content:center;min-height:100vh}
-  /* 向导窗口比内容高，底栏得钉在窗口底部，不然中间空一大块 */
-  .wrap{width:100%;max-width:430px;display:flex;flex-direction:column;
-    min-height:calc(100vh - 34px)}
-  .topbar{display:flex;align-items:center;gap:12px;height:26px;margin-bottom:14px}
+    -webkit-user-select:none;user-select:none;overflow:hidden;
+    height:100vh;display:flex;justify-content:center}
+  /* 底栏永远钉在窗口底部，内容区自己滚 —— 以前内容一长就把「下一步」挤到屏幕外 */
+  .wrap{width:100%;max-width:480px;display:flex;flex-direction:column;
+    height:calc(100vh - 34px);min-height:0}
+  .topbar{display:flex;align-items:center;gap:12px;height:26px;margin-bottom:14px;flex:0 0 auto}
   .brand{display:inline-flex;align-items:center;font-size:13px;font-weight:600;color:#3a4250}
   .brand .sep{display:inline-block;width:4px;height:4px;border-radius:50%;
     background:#98a0ad;margin:0 7px}
@@ -2574,19 +3247,28 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
     background:#fff;color:var(--brand);font:600 12px/1 inherit;cursor:pointer}
 
   h1{font-size:20px;margin:0 0 6px;letter-spacing:-.2px}
+  .step[data-step="1"] h1{font-size:19px;margin-bottom:4px}
+  .step[data-step="1"] .sub{margin-bottom:10px}
   .sub{color:var(--sub);font-size:13.5px;margin:0 0 20px;line-height:1.6}
-  .stage{flex:1;min-height:0}
+  .stage{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding-right:2px}
+  .stage::-webkit-scrollbar{width:6px}
+  .stage::-webkit-scrollbar-thumb{background:#d6dae2;border-radius:3px}
+  .stage::-webkit-scrollbar-track{background:transparent}
 
-  .checks{list-style:none;margin:0 0 16px;padding:0;border:1px solid var(--line);
+  .checks{list-style:none;margin:0 0 12px;padding:0;border:1px solid var(--line);
     border-radius:14px;background:var(--card);overflow:hidden}
-  .checks li{display:flex;align-items:center;gap:10px;padding:13px 16px;font-size:13.5px}
+  .checks li{display:flex;align-items:center;gap:10px;padding:8px 14px;font-size:13px}
   .checks li + li{border-top:1px solid var(--line)}
+  .checks li.sep{border-top-color:#d9dee7}
   .checks .ico{width:16px;height:16px;border-radius:50%;flex:0 0 16px;
-    background:#e9ecf1;position:relative;transition:.2s}
+    background:#e9ecf1;position:relative}
   .checks .ico::after{content:"";position:absolute;left:5px;top:2px;width:4px;height:8px;
     border:solid #fff;border-width:0 2px 2px 0;transform:rotate(40deg);opacity:0}
   .checks li.ok .ico{background:var(--ok)}
   .checks li.ok .ico::after{opacity:1}
+  .checks li.wait .ico{background:var(--warn)}
+  .checks li.wait .ico::after{opacity:0}
+  .checks li.wait em{color:var(--warn)}
   .checks li.bad .ico{background:var(--bad)}
   .checks li.bad .ico::after{opacity:0}
   .checks li em{margin-left:auto;font-style:normal;font-size:12.5px;color:var(--sub);
@@ -2594,22 +3276,52 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
   .checks li.bad em{color:var(--bad)}
 
   .note{background:#fff;border:1px solid var(--line);border-radius:11px;
-    padding:11px 13px;font-size:12.5px;color:var(--sub);line-height:1.65}
-  .note + .note{margin-top:10px}
-  .note.warn{background:#fdf6e8;border-color:#f2e2c2;color:var(--warn)}
+    padding:11px 13px;font-size:12.5px;color:var(--sub);line-height:1.65;margin:0 0 12px}
+  /* 三块卡片之间统一 12px：检查卡 / 防火墙提示 / 扫码卡，谁在中间都不贴边 */
+  .note.warn{background:#fdf6e8;border-color:#f2e2c2;color:var(--warn);padding:7px 11px}
+  /* 修失败才是"真出事了"，用红；黄只表示"还没弄好，点一下就行" */
+  .note.bad{background:#fdf0f0;border-color:#f3d2d2;color:#b02a2a}
+  .note .why{display:block;margin-top:5px;font-size:12px;opacity:.9}
+  .note code{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;
+    background:rgba(0,0,0,.05);border-radius:4px;padding:1px 4px;overflow-wrap:anywhere}
   .note b{color:inherit}
-  .note button{border:0;background:var(--brand);color:#fff;font:600 12px/1 inherit;
-    padding:6px 12px;border-radius:7px;cursor:pointer;margin-left:4px}
+  .note .fwrow{display:flex;align-items:center;gap:10px}
+  .note .fwrow #fwText{flex:1 1 auto;min-width:0}
+  .note .fwhint{margin-top:4px;font-size:11.5px;line-height:1.5}
+  .fwbts{margin-left:auto;display:flex;gap:8px;flex:0 0 auto}
 
-  .qrwrap{display:flex;gap:18px;align-items:center;margin:0 0 16px}
+  /* 向导里只有这一套按钮：高度/字号/内边距统一，宽度按字数自己长 */
+  .wbtn{height:28px;padding:0 12px;border-radius:7px;border:1px solid transparent;
+    font-family:inherit;font-size:12px;font-weight:600;line-height:1;
+    display:inline-flex;align-items:center;justify-content:center;
+    box-sizing:border-box;white-space:nowrap;cursor:pointer}
+  .wbtn-primary{background:var(--brand);color:#fff;border-color:var(--brand)}
+  .wbtn-line{background:#fff;color:var(--txt);border-color:rgba(0,0,0,.14)}
+  .wbtn:disabled{opacity:.55;cursor:default}
+
+  .qrwrap{display:flex;gap:16px;align-items:center;margin:0 0 10px}
   .qrbox{background:#fff;border:1px solid var(--line);border-radius:12px;padding:9px;
     flex:0 0 auto}
   .qrbox svg{width:132px;height:132px;display:block}
   .qrbox.small svg{width:86px;height:86px}
+  .qrbox.tiny{padding:0;width:fit-content}
+  .qrbox.tiny svg{width:68px;height:68px}
+  .qrwrap.card{display:flex;gap:14px;align-items:flex-start;padding:8px;
+    border:1px solid var(--line);border-radius:10px;background:#fff;margin:0 0 10px}
+  .qrleft{flex:0 0 auto}
+  .qrleft .lbl{font-size:12px;color:var(--sub);margin-bottom:5px}
+  .qrright{flex:1;min-width:0;margin-top:23px;height:70px;
+    display:flex;flex-direction:column;justify-content:space-between}
+  .addrline{display:flex;align-items:center;gap:8px}
+  .addrline .addr{flex:1;min-width:0;font:600 11.5px/1.4 ui-monospace,Menlo,monospace;
+    color:var(--brand);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .qrright .hint{font-size:11.5px;color:var(--sub);line-height:1.3;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .qrmeta{min-width:0}
   .qrmeta .lbl{font-size:12px;color:var(--sub);margin-bottom:6px}
   .qrmeta .addr{font:600 13px/1.5 ui-monospace,Menlo,monospace;color:var(--brand);
     overflow-wrap:anywhere}
+  .qrmeta .hint{font-size:12px;color:var(--sub);margin-top:6px;line-height:1.55}
   .copybtn{margin-top:10px;border:1px solid var(--line);background:#fff;color:var(--txt);
     font:500 12.5px/1 inherit;padding:8px 12px;border-radius:8px;cursor:pointer}
 
@@ -2729,24 +3441,45 @@ WIZARD_PAGE = r"""<!DOCTYPE html>
       <ul class="checks">
         <li id="ck-svc"><span class="ico"></span><span data-k="ckSvc">服务</span><em id="v-svc">…</em></li>
         <li id="ck-port"><span class="ico"></span><span data-k="ckPort">端口</span><em id="v-port">…</em></li>
-        <li id="ck-fw"><span class="ico"></span><span data-k="ckFw">Windows 防火墙</span><em id="v-fw">…</em></li>
         <li id="ck-ip"><span class="ico"></span><span data-k="ckIp">局域网地址</span><em id="v-ip">…</em></li>
+        <li id="ck-fw" class="sep"><span class="ico"></span><span data-k="ckFw">Windows 防火墙</span><em id="v-fw">…</em></li>
+        <li id="ck-phone"><span class="ico"></span><span data-k="ckPhone">手机连接</span><em id="v-phone">…</em></li>
       </ul>
+
       <div class="note warn" id="fwNote" hidden>
-        <span id="fwText" data-k="fwFix">Windows 防火墙没放行，手机连不上。</span>
-        <button id="fixFw" data-k="fix">一键放行</button>
+        <div class="fwrow">
+          <span id="fwText" data-k="fwFix">Windows 防火墙没放行，手机连不上。</span>
+          <span class="fwbts">
+            <button class="wbtn wbtn-primary" id="fixFw" data-k="fix">授权放行</button>
+            <button class="wbtn wbtn-line" id="fwSettings" data-k="openFw" hidden>打开防火墙设置</button>
+          </span>
+        </div>
+        <div class="fwhint" id="fwWhy"></div>
       </div>
-      <div class="note" data-k="s1n">手机和电脑要连同一个 Wi-Fi。公司网络、酒店网络常常把设备互相隔离，那种情况下换成手机热点也能用。</div>
+
+      <div class="qrwrap card">
+        <div class="qrleft">
+          <div class="lbl" data-k="s1qr">手机扫码打开</div>
+          <div class="qrbox tiny">{{MQR1}}</div>
+        </div>
+        <div class="qrright">
+          <div class="addrline">
+            <span class="addr" id="mainAddr">{{ADDR}}</span>
+            <button class="wbtn wbtn-line" id="copyMain" data-k="copy">复制地址</button>
+          </div>
+          <div class="hint" data-k="s1hint">同一 Wi-Fi，打开后自动变绿；公司/酒店网络可能隔离设备。</div>
+        </div>
+      </div>
     </section>
 
     <section class="step" data-step="2" hidden>
-      <h1 data-k="s2t">用手机扫这个码</h1>
-      <p class="sub" data-k="s2s">这一步只在安装时做一次，用来配置「快捷指令」（方式二）</p>
+      <h1 data-k="s2t">添加快捷指令</h1>
+      <p class="sub" data-k="s2s">扫这个码，把快捷指令加到手机，后续用着更便捷。</p>
       <div class="qrwrap">
         <div class="qrbox">{{WQR}}</div>
         <div class="qrmeta">
           <div class="lbl" data-k="s2lbl">配置页</div>
-          <div class="addr">{{ADDR}}/setup</div>
+          <div class="addr" id="setupAddr">{{ADDR}}/setup</div>
           <button class="copybtn" id="copyAddr" data-k="copy">复制地址</button>
         </div>
       </div>
@@ -2821,11 +3554,14 @@ var T = {
   zh: {}, en: {
     s1t:"Getting ready", s1s:"Checking whether your phone can reach this PC",
     ckSvc:"Service", ckPort:"Port", ckFw:"Windows Firewall", ckIp:"LAN address",
-    fwFix:"Windows Firewall is blocking your phone.",
+    ckPhone:"Phone", s1qr:"Scan with your phone",
+    s1hint:"Same Wi-Fi — it turns green once opened; office/hotel networks may isolate devices.",
+    fwFix:"Windows Firewall is blocking your phone",
     fwUnknown:"Could not read the firewall state. Just allow it once.",
-    fix:"Allow",
+    fix:"Grant access", openFw:"Open firewall settings",
+    failed:"failed", failHead:"Could not allow it: ", netErr:"No response from the service: ",
     s1n:"Your phone and PC must be on the same Wi-Fi. Office and hotel networks often isolate devices — tethering to your phone's hotspot also works.",
-    s2t:"Scan this with your phone", s2s:"One-time step, only needed to set up the Shortcuts (Way 2)",
+    s2t:"Add the shortcuts", s2s:"Scan this to add the shortcuts — everything gets easier afterwards.",
     s2lbl:"Setup page", copy:"Copy address",
     s2n:"Scan it with the iPhone Camera app, or open the address in Safari. WeChat can set up the shortcuts too — it just cannot add the page to your Home Screen.",
     s3t:"Meet the icon in your tray", s3s:"The service stays in the background; this little icon is its door",
@@ -2840,7 +3576,7 @@ var T = {
     s4n:"Forgot the address? Click the tray icon anytime and scan this code.",
     prev:"Back", next:"Next", done:"Done", closeTip:"You can close this window now",
     running:"running", available:"reachable", allowed:"allowed", blocked:"blocked",
-    unknown:"unknown", copied:"Copied"
+    unknown:"unknown", copied:"Copied", checking:"checking…"
   }
 };
 var LANG = 'zh', STEP = 1;
@@ -2855,7 +3591,7 @@ function applyLang(lang){
     if (v != null) el.innerHTML = v;
   });
   document.documentElement.lang = (lang === 'en') ? 'en' : 'zh-CN';
-  document.title = (lang === 'en') ? 'First run - DropToWin' : '第一次使用 · 随手传';
+  document.title = (lang === 'en') ? 'DropToWin · Setup' : '随手传 · DropToWin · 配置向导';
   document.getElementById('langBtn').textContent = (lang === 'en') ? '中文' : 'EN';
   syncFoot();
 }
@@ -2887,17 +3623,21 @@ function finish(){
 
 document.getElementById('prev').onclick = function(){ show(STEP - 1); };
 document.getElementById('langBtn').onclick = function(){ applyLang(LANG === 'en' ? 'zh' : 'en'); };
-document.getElementById('copyAddr').onclick = function(){
-  var t = document.querySelector('.addr').textContent.trim();
+function copyFrom(id, btn){
+  var el = document.getElementById(id);
+  if (!el) return;
+  var t = el.textContent.trim();
   var ta = document.createElement('textarea');
   ta.value = t; ta.style.cssText = 'position:fixed;opacity:0';
   document.body.appendChild(ta); ta.select();
   try { document.execCommand('copy'); } catch(e) {}
   document.body.removeChild(ta);
-  var b = this; var old = b.innerHTML;
-  b.innerHTML = (LANG === 'en') ? T.en.copied : '已复制';
-  setTimeout(function(){ b.innerHTML = old; }, 900);
-};
+  var old = btn.innerHTML;
+  btn.innerHTML = (LANG === 'en') ? T.en.copied : '已复制';
+  setTimeout(function(){ btn.innerHTML = old; }, 900);
+}
+document.getElementById('copyAddr').onclick = function(){ copyFrom('setupAddr', this); };
+document.getElementById('copyMain').onclick = function(){ copyFrom('mainAddr', this); };
 
 /* 第一步是真体检，不是写死的对勾 */
 function mark(id, state, text){
@@ -2907,35 +3647,158 @@ function mark(id, state, text){
   var em = li.querySelector('em');
   if (em && text != null) em.textContent = text;
 }
-fetch('/api/health', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(d){
-  mark('ck-svc', 'ok', 'v' + d.version);
-  mark('ck-port', 'ok', d.port + '');
-  var fw = document.getElementById('fwNote'), ft = document.getElementById('fwText');
-  if (d.firewall === true) {
-    mark('ck-fw', 'ok', LANG === 'en' ? T.en.allowed : '已放行');
-  } else if (d.firewall === false) {
-    mark('ck-fw', 'bad', LANG === 'en' ? T.en.blocked : '未放行');
-    ft.innerHTML = LANG === 'en' ? T.en.fwFix : 'Windows 防火墙没放行，手机连不上。';
-    fw.hidden = false;
+
+/* 防火墙提示条。三档：
+   warn = 还没弄好，黄色，给按钮（原先是死胡同：失败啥也不说）
+   bad  = 刚试过没成功，红色，把原因和建议一起摊开
+   ok   = 不显示这条 */
+function esc(s){
+  return String(s).replace(/[&<>"]/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
+  });
+}
+function fwShow(kind, title, why, hint, withBtns){
+  var note = document.getElementById('fwNote');
+  var ft = document.getElementById('fwText');
+  var wy = document.getElementById('fwWhy');
+  var fs = document.getElementById('fwSettings');
+  var b = document.getElementById('fixFw');
+  var lines = [];
+  if (why) lines.push(esc(why));
+  if (hint) lines.push(esc(hint));
+  ft.textContent = title;
+  wy.innerHTML = lines.join('；');
+  wy.hidden = !lines.length;
+  fs.hidden = !withBtns;                 /* 已经"等手机"的时候不给按钮，免得乱点 */
+  b.hidden = false;
+  b.disabled = false;
+  b.style.opacity = 1;
+  b.textContent = (LANG === 'en') ? T.en.fix : '授权放行';
+  note.className = 'note ' + (kind === 'bad' ? 'bad' : 'warn');
+  note.hidden = false;
+}
+function fwHide(){
+  document.getElementById('fwNote').hidden = true;
+}
+
+var healthBusy = false, FWCHECK = true, fwWait = false;
+
+function urlFwcheck(){
+  var q = new URLSearchParams(location.search).get('fwcheck');
+  return q === '0' ? false : (q === '1' ? true : null);
+}
+
+function setPhone(d){
+  if (d.phone_seen) {
+    mark('ck-phone', 'ok', d.phone_ip || (LANG === 'en' ? 'connected' : '已连接'));
   } else {
-    /* 查不出来也得给个按钮 —— 之前这里只显示"未知"，用户无处可点 */
-    mark('ck-fw', 'bad', LANG === 'en' ? T.en.unknown : '未知');
-    ft.innerHTML = LANG === 'en' ? T.en.fwUnknown : '没查到防火墙状态，建议直接放行一次。';
-    fw.hidden = false;
+    mark('ck-phone', '', LANG === 'en' ? 'not connected yet' : '还没连过');
   }
-  mark('ck-ip', 'ok', d.ip || '');
-}).catch(function(){
-  mark('ck-svc', 'bad', '×');
-  mark('ck-port', 'bad', '×');
-});
+}
+
+function loadHealth(){
+  if (healthBusy) return;
+  healthBusy = true;
+  fetch('/api/health', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(d){
+    healthBusy = false;
+    mark('ck-svc', 'ok', 'v' + d.version);
+    mark('ck-port', 'ok', d.port + '');
+    mark('ck-ip', 'ok', d.ip || '');
+    var q = urlFwcheck();
+    FWCHECK = (q === null) ? (d.fwcheck !== false) : q;
+    setPhone(d);
+    var why = d.fw_detail || '';
+    if (d.firewall === true) {
+      fwWait = false;
+      mark('ck-fw', 'ok', LANG === 'en' ? 'allowed (private)' : '已放行（专用）');
+      fwHide();
+    } else if (d.firewall === false) {
+      fwWait = false;
+      mark('ck-fw', 'bad', LANG === 'en' ? T.en.blocked : '未放行');
+      fwShow('warn', LANG === 'en' ? T.en.fwFix : '防火墙没放行',
+             why, LANG === 'en' ? '' : '点「授权放行」就行，会弹一次管理员授权。', true);
+    } else if (fwWait) {
+      /* 刚授权过：保留"已放行/等手机"，别被 2 秒轮询打回"未验证" */
+    } else {
+      mark('ck-fw', '', LANG === 'en' ? T.en.unknown : '未验证');
+      fwShow('warn', LANG === 'en' ? T.en.fwUnknown : '防火墙还没验证过',
+             '', LANG === 'en' ? '' : '不影响使用；连不上再点「授权放行」。', true);
+    }
+    if (!document.hidden) setTimeout(loadHealth, 2000);
+  }).catch(function(){
+    healthBusy = false;
+    mark('ck-svc', 'bad', '×');
+    mark('ck-port', 'bad', '×');
+    if (!document.hidden) setTimeout(loadHealth, 3000);
+  });
+}
+loadHealth();
+document.addEventListener('visibilitychange', function(){ if (!document.hidden) loadHealth(); });
+
+function checkRule(tries){
+  fetch('/api/fwcheck', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(d){
+    if (d.exists === true) {
+      mark('ck-fw', 'wait', LANG === 'en' ? 'allowed (private) · waiting for the phone'
+                                          : '已放行（专用）· 等手机连一次');
+      fwShow('warn', LANG === 'en' ? 'Rule confirmed' : '规则已确认', '',
+             LANG === 'en' ? '' : '手机打开上面的二维码，2 秒内会自动变绿。', false);
+    } else if (d.disabled) {
+      mark('ck-fw', 'wait', LANG === 'en' ? 'granted · waiting for the phone'
+                                          : '已授权 · 等手机连一次');
+    } else if (tries < 3) {
+      setTimeout(function(){ checkRule(tries + 1); }, 700);
+    } else {
+      fwWait = false;
+      mark('ck-fw', 'bad', LANG === 'en' ? 'not granted' : '授权没生效');
+      fwShow('bad', LANG === 'en' ? 'The rule was not created' : '规则没建成功', '',
+             LANG === 'en' ? '' : '可能是 UAC 被取消，或被安全软件拦了。点「授权放行」再试一次。', true);
+    }
+  }).catch(function(){
+    if (tries < 3) setTimeout(function(){ checkRule(tries + 1); }, 700);
+    else mark('ck-fw', '', LANG === 'en' ? 'granted · waiting for the phone' : '已授权 · 等手机连一次');
+  });
+}
 
 document.getElementById('fixFw').onclick = function(){
-  var b = this; b.disabled = true; b.textContent = '…';
+  var b = this;
+  b.disabled = true; b.style.opacity = .55;
+  b.textContent = (LANG === 'en') ? 'Working…' : '正在申请授权…';
   fetch('/api/allow-firewall', {method:'POST'}).then(function(r){ return r.json(); }).then(function(d){
-    if (d.ok) { mark('ck-fw', 'ok', LANG === 'en' ? T.en.allowed : '已放行');
-      document.getElementById('fwNote').hidden = true; }
-    else { b.disabled = false; b.textContent = (LANG === 'en') ? T.en.fix : '修复'; }
-  }).catch(function(){ b.disabled = false; b.textContent = '修复'; });
+    if (d.ok) {
+      if (d.pending) {
+        /* 提权命令是异步的：先给"已授权"的确定态，再决定要不要跑一次自检 */
+        fwWait = true;
+        if (FWCHECK) {
+          mark('ck-fw', 'wait', LANG === 'en' ? 'granted · checking the rule…' : '已授权 · 确认规则…');
+          fwShow('warn', LANG === 'en' ? 'Checking the firewall rule' : '正在确认防火墙规则', '',
+                 LANG === 'en' ? '' : '马上就好，不用再点。', false);
+          checkRule(0);
+        } else {
+          mark('ck-fw', 'wait', LANG === 'en' ? 'granted · waiting for the phone' : '已授权 · 等手机连一次');
+          fwShow('warn', LANG === 'en' ? 'Granted' : '已授权放行', '',
+                 LANG === 'en' ? '' : '手机打开上面的二维码，2 秒内会自动变绿。', false);
+        }
+      } else {
+        fwWait = false;
+        mark('ck-fw', 'ok', LANG === 'en' ? T.en.allowed : '已放行');
+        fwHide();
+      }
+    } else {
+      fwWait = false;
+      /* 失败必须说明白：UAC 取消了 / netsh 报错 / 权限不足，三种情况修法不同 */
+      mark('ck-fw', 'bad', LANG === 'en' ? T.en.failed : '没成功');
+      fwShow('bad',
+        (LANG === 'en' ? T.en.failHead : '放行没成功：') + (d.detail || ''),
+        '', (d.hint || ''), true);
+    }
+  }).catch(function(e){
+    mark('ck-fw', 'bad', LANG === 'en' ? T.en.failed : '没成功');
+    fwShow('bad', (LANG === 'en' ? T.en.netErr : '服务没响应：') + e, '', '', true);
+  });
+};
+
+document.getElementById('fwSettings').onclick = function(){
+  fetch('/api/open-fwsettings', {cache:'no-store'}).catch(function(){});
 };
 
 var q = '';
@@ -2988,7 +3851,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
 
     # -------- GET
+    def _note_client(self):
+        """手机能访问到我们，就说明防火墙根本没挡住 —— 这是最硬的证据。
+
+        比跑 netsh 查规则可信得多，而且零成本。每次进程只写一次 config。
+        """
+        try:
+            ip = self.client_address[0]
+        except Exception:                          # noqa: BLE001
+            return
+        if ip in ("127.0.0.1", "::1", "localhost"):
+            return
+        # 本机也有 LAN IP：电脑自己用 http://192.168.x.x:8899 打开向导时，
+        # 来源就是本机 LAN IP —— 那不是"外部设备连上了"，不能当放行证据。
+        try:
+            if ip in lan_ips():
+                return
+        except Exception:                          # noqa: BLE001
+            pass
+        # 先记"谁连过"，再判断要不要写 config：授权/规则确认后 state 已经是
+        # True，以前在这里直接 return，phone_ip 永远记不上，面板就一直"未连"。
+        _FW["phone_ip"] = ip
+        if _FW["state"] is True:
+            return
+        _fw_remember(True, "phone_access",
+                     "已放行（手机 %s 访问成功）" % ip)
+
     def do_GET(self):
+        self._note_client()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -3010,13 +3900,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send(200, data, "image/x-icon")
             return
+        if path == "/api/fwcheck":
+            # 授权后的一次性自检：只判规则在不在，不解析本地化文本。
+            # 非管理员也能跑（实测 rc=0/1），不会弹 UAC。
+            if not FWCHECK:
+                self._json({"ok": False, "disabled": True, "exists": None})
+                return
+            try:
+                r = _spawn(["netsh", "advfirewall", "firewall", "show",
+                            "rule", "name=" + FW_RULE], timeout=8)
+                self._json({"ok": True, "exists": r.returncode == 0})
+            except Exception as exc:               # noqa: BLE001
+                self._json({"ok": False, "exists": None, "detail": str(exc)})
+            return
         if path == "/api/health":
             self._json({
                 "ok": True, "version": VERSION, "port": PORT,
                 "ip": lan_ip(), "ips": lan_ips(),
                 "heic": HEIC_SUPPORT,
+                # 只读内存：不再有任何后台探测，也就不会有"检查中"卡住的情况
                 "firewall": firewall_state(),
+                "fw_detail": firewall_detail(),
+                "fw_pending": False,              # 兼容老前端：永远不是"检查中"
+                "fw_verified": _FW["state"] is not None,
+                "phone_seen": bool(_FW.get("phone_ip")),
+                "phone_ip": _FW.get("phone_ip") or "",
+                "fwcheck": FWCHECK,
             })
+            return
+        if path == "/api/quit":
+            # --stop 用：优雅退出（托盘和服务在同一个进程里，退出即全停）
+            self._json({"ok": True})
+            threading.Timer(0.3, lambda: os._exit(0)).start()
+            return
+        if path == "/api/open-fwsettings":
+            # 修不动的时候，至少让用户能自己看一眼防火墙设置
+            try:
+                _popen(["control.exe", "firewall.cpl"])
+                self._json({"ok": True})
+            except Exception as exc:                # noqa: BLE001
+                self._json({"ok": False, "detail": str(exc)})
             return
         if path == "/api/wake":
             # 已经有一个实例在跑：把它的托盘面板唤起来，然后新进程自己退出
@@ -3054,6 +3977,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # -------- POST
     def do_POST(self):
+        self._note_client()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
@@ -3066,7 +3990,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif path == "/api/file":
                 self._post_file(parsed.query)
             elif path == "/api/allow-firewall":
-                self._json({"ok": allow_firewall()})
+                ok, detail, hint = allow_firewall()
+                self._json({"ok": ok, "detail": detail, "hint": hint,
+                            # 提权是异步的：命令提交成功、但还没被手机证实
+                            "pending": bool(ok and _FW["state"] is None)})
             else:
                 self._send(404, "Not found")
         except Exception as e:  # noqa: BLE001
@@ -3360,7 +4287,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _download(self, rel):
         rel = urllib.parse.unquote(rel)
         parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".", "..")]
-        if len(parts) != 2:
+        if len(parts) != 2 or parts[0] not in SHARE_NAMES:
             self._send(400, "路径不合法")
             return
         folder = os.path.join(BASE_DIR, parts[0])
@@ -3382,9 +4309,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 # ---------------------------------------------------------------- 卸载
 def _run(cmd, timeout=25):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="mbcs",
-                           errors="replace", timeout=timeout,
-                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        r = _spawn(cmd, timeout=timeout, text=True, encoding="mbcs", errors="replace")
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except Exception as exc:
         return 1, str(exc)
@@ -3403,31 +4328,54 @@ def _pids_on_port(port: int) -> list:
 
 
 def _pids_running(*needles: str) -> list:
-    """命令行里带这些关键字的进程（用来找 watchdog）。"""
-    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -or "
-          "$_.Name -like 'DropToWin*' } | Select-Object -ExpandProperty ProcessId")
-    code, out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=30)
-    if code != 0:
+    """程序路径里带这些关键字的进程。
+
+    以前用 PowerShell 查命令行，两个毛病：慢（每个 pid 起一次），而且在打包后的
+    exe 里根本起不来。改成 EnumProcesses + QueryFullProcessImageName，几百毫秒。
+    """
+    import ctypes.wintypes as wt
+    k32 = ctypes.windll.kernel32
+    psapi = ctypes.WinDLL("psapi")
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD,
+                                               wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+
+    arr = (wt.DWORD * 4096)()
+    used = wt.DWORD()
+    if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr),
+                               ctypes.byref(used)):
         return []
-    pids = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line.isdigit():
+    total = used.value // ctypes.sizeof(wt.DWORD)
+    nds = [n.lower() for n in needles if n]
+    me = os.getpid()
+    out = []
+    for i in range(total):
+        pid = int(arr[i])
+        if not pid or pid == me:
             continue
-        pid = int(line)
-        code2, info = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                            f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"],
-                           timeout=15)
-        cmdline = (info or "").lower()
-        if any(n.lower() in cmdline for n in needles):
-            pids.append(pid)
-    return pids
+        h = k32.OpenProcess(0x1000, False, pid)      # QUERY_LIMITED_INFORMATION
+        if not h:
+            continue
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wt.DWORD(1024)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                path = buf.value.lower()
+                if nds and any(n in path for n in nds):
+                    out.append(pid)
+        except Exception:
+            pass
+        finally:
+            k32.CloseHandle(h)
+    return out
 
 
 UNINSTALL_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>卸载完成 · 随手传</title>
+<title>卸载完成 · 随手传 · DropToWin</title>
 <link rel="icon" href="/favicon.ico">
 <style>
   :root{--bg:#f6f7f9;--card:#fff;--line:#e6e8ec;--txt:#1a1c20;--sub:#777d87;--brand:#2f6bff;--ok:#1a9c50}
@@ -3459,14 +4407,10 @@ UNINSTALL_PAGE = r"""<!DOCTYPE html>
   button:active{transform:translateY(1px)}
 </style></head>
 <body><div class="wrap">
-  <h1>已卸载</h1>
-  <p class="sub">程序和服务都清掉了，你的文件一个没动</p>
+  <h1>{{TITLE}}</h1>
+  <p class="sub">{{SUB}}</p>
   <ul>{{STEPS}}</ul>
-  <div class="note">
-    收件箱、文本、发给我这三个文件夹还留着，里面的东西都在：<br>
-    <code>{{DATA}}</code><br>
-    确认不要了，就自己把这个文件夹删掉。
-  </div>
+  {{NOTE}}
   <div class="foot">
     <button id="open">打开这个文件夹</button>
     <button class="primary" id="done">完成</button>
@@ -3476,27 +4420,44 @@ UNINSTALL_PAGE = r"""<!DOCTYPE html>
 document.getElementById('open').onclick = function(){
   fetch('/open', {method:'POST'});
 };
+/* 点完成 = 关掉这个窗口（以前只改文字，用户以为按钮坏了） */
 document.getElementById('done').onclick = function(){
-  this.disabled = true; this.textContent = '可以关掉这个窗口了';
-  fetch('/done', {method:'POST'});
+  this.disabled = true; this.textContent = '正在关闭…';
+  try { fetch('/done', {method:'POST'}); } catch(e) {}
+  setTimeout(function(){ try { window.close(); } catch(e) {} }, 120);
 };
 </script>
 </body></html>
 """
 
 
-def _uninstall_window(steps, data_dir) -> None:
+def _uninstall_window(steps, data_dir, keep_data=True, ok_all=True) -> None:
     """卸载结果的小窗口。服务已经停了，所以现起一个只管这一个页面的临时服务。"""
     rows = []
     for text, ok in steps:
         rows.append('<li%s><i></i><span>%s</span></li>'
                     % ("" if ok else ' class="warn"', html.escape(text)))
+    title = "已卸载" if ok_all else "卸载未完成"
+    if keep_data:
+        sub = ("程序和服务都清掉了，你的文件一个没动" if ok_all
+               else "有几项没做成，文件都还在，可以重启后再试一次")
+        note = ('<div class="note">收件箱、文本这两个文件夹还留着，'
+                '里面的东西都在：<br><code>%s</code><br>'
+                '确认不要了，就把这个文件夹删掉。</div>' % html.escape(data_dir))
+    else:
+        sub = "程序、服务、文件和配置都清掉了"
+        note = ('<div class="note">整个文件夹会在关掉这个窗口后删除：'
+                '<br><code>%s</code><br>'
+                '如果有文件正被别的程序占用，会留到重启后再清。</div>'
+                % html.escape(data_dir))
     page = (UNINSTALL_PAGE.replace("{{STEPS}}", "".join(rows))
-            .replace("{{DATA}}", html.escape(data_dir)))
+            .replace("{{TITLE}}", title)
+            .replace("{{SUB}}", sub)
+            .replace("{{NOTE}}", note))
     body = page.encode("utf-8")
 
     srv = _MiniServer(body)
-    _open_window("http://127.0.0.1:%d/" % srv.port, "520,660")
+    _open_window("http://127.0.0.1:%d/" % srv.port, "520,680")
     srv.wait(180)
 
 
@@ -3538,8 +4499,10 @@ class _MiniServer:
                 self.wfile.write(outer._body)
 
             def do_POST(self):
+                # 这两个按钮以前是死的：open_path 只定义在 tray.py 里，
+                # 这里直接 NameError（用户看到的"点了没反应"）。
                 if self.path == "/open":
-                    open_path(BASE_DIR)
+                    _open_folder(BASE_DIR)
                 elif self.path == "/done":
                     outer._stop = True
                 self._reply()
@@ -3558,98 +4521,393 @@ class _MiniServer:
             pass
 
 
-def do_uninstall(dry: bool = False, ui: bool = True) -> int:
-    """卸载：删自启 → 停进程 → 撤防火墙 → 删程序（数据保留）。
+# 卸载时保留的条目。【发给我】已经废弃，但老机器上可能还留着用户的文件，
+# 这里只做"别删用户东西"的保护；config.json 已移到 logs 里，随程序删除。
+DATA_NAMES = ("收件箱", "文本", "发给我")
 
-    顺序不能反：先删自启再杀进程，否则 watchdog 会自己爬回来。
-    程序文件删不掉多半是因为自己还在跑（exe 版），这种情况提示用户重开一次。
+
+def _wipe_program_files(root: str, keep_data: bool):
+    """删程序文件。返回删不掉的条目名（正在运行的 .bat、被占用的目录）。
+
+    目录用 ignore_errors 递归删：先把里面能删的都删掉，最后卡在目录本身上，
+    退出后由批处理补一刀，比整个 rmtree 抛异常留下一堆文件强。
     """
-    tag = "[试运行] " if dry else ""
-    steps = []
-
-    def add(text, ok=True):
-        steps.append((text, ok))
-        print(tag + text)
-
-    startup = os.path.join(os.environ.get("APPDATA", ""),
-                           r"Microsoft\Windows\Start Menu\Programs\Startup")
-    gone = []
-    for name in ("DropToWin.vbs", "DropToWin.lnk"):
-        fp = os.path.join(startup, name)
-        if not os.path.exists(fp):
+    failed = []
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError:
+        return ["(unreadable)"]
+    for name in entries:
+        if keep_data and name in DATA_NAMES:
             continue
-        if dry:
-            gone.append(name)
+        fp = os.path.join(root, name)
+        if os.path.isdir(fp):
+            shutil.rmtree(fp, ignore_errors=True)
+            if os.path.isdir(fp):
+                failed.append(name)
             continue
         try:
             os.remove(fp)
-            gone.append(name)
-        except Exception as exc:
-            add("删除开机自启 %s 失败：%s" % (name, exc), False)
-    add("已删除开机自启：%s" % "、".join(gone) if gone else "没有开机自启，跳过")
+        except Exception:
+            failed.append(name)
+    return failed
 
-    victims = set(_pids_running(HERE))
-    victims.update(_pids_on_port(PORT))
-    victims.discard(os.getpid())
-    if victims:
-        for pid in sorted(victims):
-            if not dry:
-                _run(["taskkill", "/PID", str(pid), "/F", "/T"])
-        add("已结束 %d 个后台进程" % len(victims))
-    else:
-        add("没有正在运行的进程")
 
-    for name in ("DropToWin-8899", "iPhoneBridge-8899"):
-        if not dry:
-            _run(["netsh", "advfirewall", "firewall", "delete", "rule", "name=" + name])
-    add("已撤销防火墙规则")
+def _schedule_cleanup(leftovers, keep_data: bool, root: str, wait_path: str = "") -> None:
+    """本进程退出后补刀：删掉刚才删不掉的残余。
 
-    root = os.path.dirname(HERE) if os.path.basename(HERE).lower() == "_tools" else HERE
+    为什么必须有这一步：
+      · exe 版 —— 正在运行的 exe 文件自己删不掉；
+      · 脚本版 —— 正在运行的 卸载.bat / 安装.bat 删不掉，`_tools` 目录也删不掉
+        （Windows 不允许删掉任何进程的当前目录）。
+    批处理必须纯 ASCII（cmd 按 OEM 代码页读），所以里面一句中文都没有。
+    """
+    if not leftovers:
+        return
+    # 先写日志再生成批处理：不然这篇日志是批处理生成之后才出现的，会被漏掉
+    boot_log("卸载收尾：留给批处理 %d 项" % len(leftovers))
+    if not any(os.path.normcase(p) == os.path.normcase(BOOT_LOG) for p, _ in leftovers):
+        leftovers = list(leftovers) + [(BOOT_LOG, False)]
+    bat = os.path.join(tempfile.gettempdir(), "dtw_cleanup_%d.bat" % os.getpid())
+    lines = [
+        "@echo off",
+        "rem generated by DropToWin uninstaller - deletes what we could not",
+        "ping -n 3 127.0.0.1 >nul",
+    ]
+    if wait_path:
+        # 边删边等：只有本批处理会删这个文件，等"它自己消失"会死循环
+        lines += [
+            ":wait",
+            'del /f /q "%s" >nul 2>&1' % wait_path,
+            'if exist "%s" goto wait' % wait_path,
+        ]
+    rest = [(p, d) for p, d in leftovers if not (wait_path and
+                                                 os.path.normcase(p) == os.path.normcase(wait_path))]
+    for path, is_dir in rest:
+        lines.append(('rmdir /s /q "%s"' if is_dir else 'del /f /q "%s"') % path + " >nul 2>&1")
+    lines.append("ping -n 2 127.0.0.1 >nul")
+    for path, is_dir in rest:
+        lines.append(('rmdir /s /q "%s"' if is_dir else 'del /f /q "%s"') % path + " >nul 2>&1")
+    if not keep_data:
+        lines.append('rmdir /s /q "%s" >nul 2>&1' % root)
+    lines += ['del /f /q "%~f0" >nul 2>&1', "exit"]
+    try:
+        # 用 mbcs（中文系统就是 GBK）：cmd 也按这个代码页读 bat，
+        # 而路径里可能有中文（比如 DropToWin-启动.log），写成 ascii 会直接抛异常
+        with open(bat, "w", encoding="mbcs", errors="replace", newline="") as f:
+            f.write("\r\n".join(lines) + "\r\n")
+        _popen(["cmd.exe", "/c", bat],
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+               creationflags=(subprocess.DETACHED_PROCESS
+                              | subprocess.CREATE_NEW_PROCESS_GROUP))
+    except Exception as exc:                       # noqa: BLE001
+        boot_log("卸载收尾失败：%r" % (exc,))
+
+
+
+def do_uninstall(dry: bool = False, ui: bool = True, deep: bool = False) -> int:
+    """卸载：关自启 → 停进程 →（可选）撤防火墙 → 删程序 → 交给退出后的批处理收尾。
+
+    顺序不能反：先关自启再杀进程。全程不需要管理员：不删防火墙规则，
+    杀进程用 TerminateProcess 而不是 taskkill（后者会被火绒当"调用系统进程"拦）。
+    """
+    tag = "[试运行] " if dry else ""
+    steps = []
+    boot_log("开始卸载：dry=%s ui=%s 目录=%s" % (dry, ui, HERE))
+
+    def add(text, ok=True):
+        steps.append((text, ok))
+        try:
+            print(tag + text)
+        except Exception:
+            pass
+
+    def stage(name, fn, ok_text, fail_text):
+        """每一步单独兜住：某一步炸了不能让后面的清理全不干。"""
+        try:
+            fn()
+        except Exception as exc:                   # noqa: BLE001
+            boot_log("卸载步骤失败 %s：%r" % (name, exc))
+            add("%s（%s）" % (fail_text, exc), False)
+            return False
+        boot_log("卸载步骤完成 %s" % name)
+        add(ok_text)
+        return True
+
+    # 程序根目录：脚本版的 HERE 是 _tools、安装版是 {app}\app，都要往上退一层。
+    # 之前这里写成 HERE，结果脚本版卸载只清了 _tools 里面，外面的安装.bat、
+    # 卸载.bat、使用说明.txt 一个没动 —— 用户看到的就是"卸载没删东西"。
+    _base = os.path.basename(HERE).lower()
+    root = os.path.dirname(HERE) if _base in ("_tools", "app") else HERE
+    # 卸载只删程序和服务，收件箱/文本一律保留 —— 不给用户做选择题。
+    keep_data = True
+
+    had = False
+    try:
+        had = _run_key_get() != "" or any(
+            os.path.exists(os.path.join(STARTUP_DIR, n))
+            for n in ("DropToWin.lnk", "DropToWin.vbs"))
+    except Exception as exc:                       # noqa: BLE001
+        boot_log("读自启状态失败：%r" % (exc,))
+
+    def _kill_autostart():
+        _run_key_set(False)
+        _drop_legacy_autostart()
+
     if dry:
-        add("程序文件：将删除（数据保留）")
+        add("已关闭开机自启" if had else "没有开机自启，跳过")
+    else:
+        stage("autostart", _kill_autostart,
+              "已关闭开机自启" if had else "没有开机自启，跳过",
+              "关闭开机自启失败")
+
+    victims = set()
+    if not dry:
+        try:
+            victims.update(_pids_on_port(PORT))
+            victims.update(_pids_on_port(8897))    # 脚本版 watchdog 的锁端口
+            victims.update(_pids_running(HERE))
+            # 自己和 onefile 启动器绝对不能杀：taskkill /T 会把我们也带走
+            victims -= _self_pids()
+        except Exception as exc:                   # noqa: BLE001
+            boot_log("找进程失败：%r" % (exc,))
+
+    def _kill_procs():
+        for pid in sorted(victims):
+            # 不用 taskkill：那是外部 exe，火绒会弹「程序调用系统进程」，
+            # 用户点了阻止 → 进程还在 → 文件锁着 → 卸载残留。
+            _terminate_pid(pid)
+
+    if dry:
+        add("后台进程：将结束 %d 个" % len(victims) if victims else "没有别的进程在跑")
+    else:
+        stage("kill", _kill_procs,
+              "已结束 %d 个后台进程" % len(victims) if victims else "没有别的进程在跑",
+              "结束进程失败")
+
+    def _drop_rules():
+        # 只有 --deep 会走到这里：一次 UAC，删完两条规则
+        ok, why = _fwdrop_run()
+        if not ok:
+            raise RuntimeError(why)
+
+    if deep:
+        # 只有显式 --deep 才删规则：删规则需要管理员，会把"一路点下一步"变成
+        # UAC + 火绒两个弹窗。留着完全无害 —— 规则按端口走，没有进程监听
+        # 它就是一条死规则，重装还能直接复用。
+        if dry:
+            add("已撤销防火墙规则")
+        else:
+            stage("firewall", _drop_rules, "已撤销防火墙规则", "撤销防火墙规则失败")
+    else:
+        # 规则保留，但不再写进用户可见的文案 —— 卸载结果只说"端口已关闭"
+        boot_log("防火墙规则保留（未删除）：%s" % FW_RULE)
+
+    failed = []
+    if dry:
+        add("程序文件：将删除" if keep_data else "程序文件和数据：将全部删除")
     elif os.path.exists(os.path.join(root, ".git")):
         add("这是源码仓库（有 .git），程序文件没删，免得把代码删了", False)
     else:
-        victims_files = []
-        for name in os.listdir(HERE):
-            if not name.lower().endswith((".py", ".exe", ".bat", ".ps1", ".vbs")):
-                continue
-            fp = os.path.join(HERE, name)
-            try:
-                os.remove(fp)
-            except Exception:
-                victims_files.append(name)
-        if victims_files:
-            add("有 %d 个程序文件正被占用，重启后再删这个文件夹就行" % len(victims_files), False)
-        else:
-            add("已删除程序文件")
-
-    if not dry:
-        for d in ("收件箱", "文本", "发给我"):
+        # 先把自己的工作目录挪出程序目录，否则 _tools 删不掉
+        try:
+            os.chdir(tempfile.gettempdir())
+        except OSError:
             pass
-    add("数据都保留着：%s" % BASE_DIR)
+        try:
+            failed = _wipe_program_files(root, keep_data)
+        except Exception as exc:                   # noqa: BLE001
+            boot_log("删程序文件失败：%r" % (exc,))
+            add("删除程序文件失败：%s" % exc, False)
+        else:
+            if failed:
+                add("有 %d 项正在使用，退出后自动清理" % len(failed))
+            else:
+                add("已删除程序文件" if keep_data else "已删除程序文件和全部数据")
+
+    if keep_data:
+        add("你的文件都留着：%s" % BASE_DIR)
+    else:
+        add("文件和配置已一并删除")
+
+    # ---------------- 自检：这四项过了才敢说"卸载完成"
+    # 以前标题恒为"卸载完成"，即使 taskkill 被拦、文件全锁着也照样报成功 ——
+    # 用户关掉窗口才发现什么都没删。现在用事实说话。
+    leftovers = []
+    for name in failed:
+        fp = os.path.join(root, name)
+        leftovers.append((fp, os.path.isdir(fp)))
+    exe = _exe_path() if _COMPILED else ""
+    if _COMPILED and not any(os.path.normcase(p) == os.path.normcase(exe)
+                             for p, _ in leftovers):
+        leftovers.append((exe, False))
+
+    # ---------------- 自检：结果窗口只显示这四项（F1）
+    # 执行过程照旧打控制台/写日志，但不再塞进结果窗口 —— 之前"已删除程序文件"
+    # 和"程序文件已清理"说的是同一件事，9 行里有 4 行是重复的。
+    checks = []
+    ok_all = True
+    if not dry:
+        def check(text, ok, detail=""):
+            nonlocal ok_all
+            line = text + (("（%s）" % detail) if detail else "")
+            checks.append((line, bool(ok)))
+            try:
+                print(tag + line)
+            except Exception:                      # noqa: BLE001
+                pass
+            if not ok:
+                ok_all = False
+            return bool(ok)
+
+        check("端口已关闭（%d 无监听）" % PORT, not _port_open(PORT))
+
+        try:
+            alive = sorted(set(_pids_running(HERE)) - _self_pids())
+        except Exception:                          # noqa: BLE001
+            alive = []
+        check("后台进程已退出", not alive,
+              ("还剩 %d 个" % len(alive)) if alive else "")
+
+        try:
+            auto_off = _run_key_get() == ""
+        except Exception:                          # noqa: BLE001
+            auto_off = False
+        check("开机自启已移除", auto_off)
+
+        pending = set(failed)
+        try:
+            rest = [n for n in os.listdir(root)
+                    if n not in DATA_NAMES and n not in pending]
+        except OSError:
+            rest = []
+        check("程序文件已清理", not rest,
+              ("还剩：" + "、".join(rest[:4])) if rest else
+              (("%d 项退出后删除" % len(pending)) if pending else ""))
+
+        if os.path.exists(os.path.join(root, ".git")):
+            check("程序文件没删（这是源码仓库）", False)
 
     print()
     print("=" * 46)
-    print("  卸载完成" if not dry else "  试运行结束，什么都没改")
+    print("  卸载完成" if (not dry and ok_all) else
+          ("  试运行结束，什么都没改" if dry else "  卸载未完成，看下面的清单"))
     print("=" * 46)
-    print("  想彻底清掉，删掉这个文件夹：%s" % root)
+    if keep_data:
+        print("  文件和配置在：%s" % BASE_DIR)
 
     if ui and not dry:
         try:
-            _uninstall_window(steps, BASE_DIR)
+            # 只把四项自检给用户看；数据目录用 BASE_DIR（py 版可能自定义到别处）
+            _uninstall_window(checks, BASE_DIR, keep_data, ok_all)
         except Exception as exc:
             print("  弹结果窗口失败：%s" % exc)
+
+    if not dry:
+        # 窗口关掉之后再补刀：批处理等本进程退出，再删掉刚才删不掉的残余
+        # （exe 版是自己那个 exe；脚本版是正在跑的 .bat 和 _tools 目录）
+        if _COMPILED:
+            _schedule_cleanup(leftovers, keep_data, root, wait_path=exe)
+        else:
+            _schedule_cleanup(leftovers, keep_data, root)
     return 0
 
 
-def _open_window(url: str, size: str = "560,900") -> bool:
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+_DPI_READY = False
+
+
+def _ensure_dpi_aware():
+    """声明 DPI 感知，只做一次。不声明的话所有度量都是被缩放过的逻辑值。"""
+    global _DPI_READY
+    if _DPI_READY:
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PER_MONITOR_DPI_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+    _DPI_READY = True
+
+
+def _work_area():
+    """屏幕工作区（已排除任务栏），返回 (left, top, width, height)，物理像素。"""
+    _ensure_dpi_aware()
+    rc = _RECT()
+    try:
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            0x0030, 0, ctypes.byref(rc), 0)              # SPI_GETWORKAREA
+    except Exception:
+        return None
+    if not ok:
+        return None
+    w, h = rc.right - rc.left, rc.bottom - rc.top
+    if w <= 0 or h <= 0:
+        return None
+    return rc.left, rc.top, w, h
+
+
+def _dpi_scale() -> float:
+    """系统缩放比例（125% → 1.25）。取不到就当 1.0，最坏是稍微偏一点。"""
+    _ensure_dpi_aware()
+    try:
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+        if dpi:
+            return dpi / 96.0
+    except Exception:
+        pass
+    try:
+        hdc = ctypes.windll.user32.GetDC(None)
+        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)   # LOGPIXELSX
+        ctypes.windll.user32.ReleaseDC(None, hdc)
+        if dpi:
+            return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def _window_center(size: str):
+    """把 "560,600" 换算成居中摆放的左上角坐标。算不出来就返回 None。
+
+    单位坑（实测踩了）：Edge/Chrome 的 --window-size 和 --window-position 收的是
+    **DIP（逻辑像素）**，不是物理像素。125% 缩放下把物理坐标直接递进去，
+    窗口会跑到 1.25 倍的位置（给 680 结果落在 850），看着就是不居中。
+    所以这里先把工作区换算成 DIP，再算中心。
+    """
+    try:
+        w, h = [int(float(x)) for x in str(size).split(",")[:2]]
+    except Exception:
+        return None
+    wa = _work_area()
+    if not wa:
+        return None
+    left, top, aw, ah = wa                       # 物理像素
+    s = _dpi_scale() or 1.0
+    left, top, aw, ah = left / s, top / s, aw / s, ah / s
+    x = int(round(left + max(0.0, (aw - w) / 2.0)))
+    y = int(round(top + max(0.0, (ah - h) / 2.0)))
+    return x, y
+
+
+def _open_window(url: str, size: str = "560,900", title_hint: str = "") -> bool:
     """用 Edge/Chrome 的 app 模式开一个没有地址栏的窗口，看起来就像自己弹的。
-    找不到浏览器就退回默认浏览器（会带地址栏，但至少能看）。"""
+    找不到浏览器就退回默认浏览器（会带地址栏，但至少能看）。
+
+    title_hint：窗口标题里的关键字。给了就起个线程去把它抢到前台 ——
+    Popen 只负责"开"，不负责"顶到最前"，那是两件事。
+    """
     # 必须用独立的配置目录：Edge 已经有进程在跑时，新命令会被转发给那个进程，
-    # --window-size 直接被吞掉，窗口就是它自己的默认大小（实测 1050×804）。
-    # 换成独立 profile 后才会真正按我们给的尺寸开窗。
-    prof = os.path.join(os.environ.get("LOCALAPPDATA") or HERE, "DropToWin", "app-window")
+    # --window-size 直接被吞掉（实测 1050×804）。放在 DropToWinCache 而不是安装目录，
+    # 是因为安装目录会被覆盖升级/整体删除，profile 混在里面既会被锁又清不干净。
+    prof = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
+                        "DropToWinCache", "app-window")
     try:
         os.makedirs(prof, exist_ok=True)
     except OSError:
@@ -3661,19 +4919,19 @@ def _open_window(url: str, size: str = "560,900") -> bool:
         os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), r"Google\Chrome\Application\chrome.exe"),
     ):
         if exe and os.path.isfile(exe):
-            args = [exe]
+            # 不走系统代理：开了 Clash/公司代理时，127.0.0.1 也可能被劫走
+            args = [exe, "--no-proxy-server"]
             if prof:
                 # 全新 profile 第一次会弹 Edge 的欢迎页，压在向导窗口上面。
                 # 先用无头模式跑一次把它初始化掉，之后就不会再出现。
                 mark = os.path.join(prof, ".dtw_warm")
                 if not os.path.exists(mark):
                     try:
-                        subprocess.run(
+                        _spawn(
                             [exe, "--headless=new", "--disable-gpu",
                              "--user-data-dir=" + prof, "--no-first-run",
                              "--virtual-time-budget=1200", "about:blank"],
-                            capture_output=True, timeout=40,
-                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                            timeout=40)
                         with open(mark, "w", encoding="utf-8") as f:
                             f.write("1")
                     except Exception:
@@ -3681,11 +4939,15 @@ def _open_window(url: str, size: str = "560,900") -> bool:
                 args += ["--user-data-dir=" + prof, "--no-first-run",
                          "--no-default-browser-check"]
             args += [f"--app={url}", f"--window-size={size}"]
+            # 居中：只给尺寸的话 Edge 会扔在左上角，看着像自己乱弹的广告窗口。
+            pos = _window_center(size)
+            if pos:
+                args.append("--window-position=%d,%d" % pos)
             try:
-                subprocess.Popen(
-                    args,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
+                _popen(args)
+                if title_hint:
+                    threading.Thread(target=_activate_window_titled,
+                                     args=(title_hint,), daemon=True).start()
                 return True
             except Exception:
                 continue
@@ -3698,22 +4960,32 @@ def _open_window(url: str, size: str = "560,900") -> bool:
 
 
 def _open_setup(ip: str, port: int):
-    return _open_window(f"http://{ip}:{port}/setup")
+    # 同样走回环：配置页是给电脑看的，没必要经过局域网/TUN
+    return _open_window(f"http://127.0.0.1:{port}/setup", "560,900", "随手传")
+
+
+def _wizard_size() -> str:
+    """610 宽；高度 690，屏幕装不下时按可用高度收紧（小屏仍能滚动看全）。"""
+    try:
+        h = int(ctypes.windll.user32.GetSystemMetrics(1))
+    except Exception:                              # noqa: BLE001
+        h = 1080
+    return "610,%d" % max(600, min(690, h - 80))
 
 
 def _open_wizard(ip: str = "", port: int = 0, lang: str = ""):
-    """新手向导。窗口大小按最长那一步定，四步都放得下、不出滚动条。"""
-    ip = ip or lan_ip()
+    """新手向导。窗口大小按最长那一步定，四步都放得下、不出滚动条。
+
+    窗口**永远走 127.0.0.1**：开 TUN/系统代理时，用 198.18.x 或 LAN IP 都可能被
+    代理接管（实测 502）。页面里的二维码是服务端按 lan_ip() 渲染的，手机扫到的
+    仍然是真实局域网地址。
+    """
     port = port or PORT
-    # 560×600：最长的一步（第 1 步带防火墙提示条）约 540px，加标题栏留有余量
-    # 带版本号：Edge 的 app 窗口会按地址记住上次的尺寸，--window-size 只在
-    # 「第一次见到这个地址」时生效。用固定的 /welcome 会一直恢复成一个被拖大的
-    # 旧窗口（用户就见过 1050×780 那种）。换版本就换身份，尺寸才归位。
-    url = f"http://{ip}:{port}/welcome"
+    url = f"http://127.0.0.1:{port}/welcome"
     if lang.lower().startswith("en"):
         url += "?lang=en"
     boot_log("打开向导：" + url)
-    return _open_window(url, "560,600")
+    return _open_window(url, _wizard_size(), "配置向导")
 
 
 # ---------------------------------------------------------------- 托盘宿主
@@ -3721,7 +4993,7 @@ def _open_wizard(ip: str = "", port: int = 0, lang: str = ""):
 class _TrayHost:
     """把服务自己的东西交给 tray.py。exe 版托盘就靠这个接进来的。"""
 
-    title = "随手传"
+    title = "随手传 · DropToWin"
 
     def __init__(self):
         self.port = PORT
@@ -3733,6 +5005,14 @@ class _TrayHost:
     @staticmethod
     def qr_matrix(text):
         return _qr_matrix(text)
+
+    def lan_ip(self):
+        """托盘面板/二维码用的地址：和主程序同一套 TUN 规避逻辑。"""
+        return lan_ip()
+
+    def phone_seen(self):
+        """有没有手机成功访问过。用来把"服务就绪"和"手机已连"分开显示。"""
+        return bool(_FW.get("phone_ip"))
 
     def probe(self):
         s = socket.socket()
@@ -3750,7 +5030,7 @@ class _TrayHost:
         """
         try:
             if _COMPILED:
-                cmd = [sys.executable]
+                cmd = [_exe_path()]
             else:
                 cmd = [sys.executable, os.path.abspath(__file__)]
             cmd += [a for a in sys.argv[1:] if a not in ("--restarting",)]
@@ -3769,50 +5049,96 @@ class _TrayHost:
         return True
 
     def autostart_enabled(self):
-        lnk = os.path.join(os.environ.get("APPDATA", ""),
-                           r"Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk")
-        return os.path.isfile(lnk)
+        return _run_key_get() != ""
 
     def set_autostart(self, on):
-        """exe 版用启动文件夹里的快捷方式，跟 enable-autostart.bat 同一套。"""
-        lnk = os.path.join(os.environ.get("APPDATA", ""),
-                           r"Microsoft\Windows\Start Menu\Programs\Startup\DropToWin.lnk")
-        try:
-            if on:
-                refresh_tray = _refresh_autostart_lnk(lnk)
-                return refresh_tray
-            if os.path.isfile(lnk):
-                os.remove(lnk)
-            return True
-        except Exception as exc:
-            print(f"  改自启失败: {exc}")
-            return False
+        """exe 版写 HKCU\\...\\Run。
+
+        以前用 PowerShell 建启动文件夹快捷方式，实测在打包后的 exe 里直接失败
+        （PowerShell 起不来，异常被吞），用户看到的就是"勾不上"。注册表这条路
+        不用起进程、不用提权、不会被安全软件当脚本拦，最稳。
+        """
+        ok = _run_key_set(on)
+        if not on:
+            _drop_legacy_autostart()          # 顺手清掉老版本留下的 .lnk/.vbs
+        return ok
 
     def open_wizard(self):
         return _open_wizard()
+
+    def net_ok(self):
+        """托盘问的是「手机能不能连上」，读防火墙缓存就行，毫秒级。
+        以前这里没实现，tray 里 hasattr 判断直接为假 —— 面板永远绿着，
+        那条「手机连不上？」的提示从来没出现过（问题 3）。"""
+        return firewall_state()
+
+    def fix_firewall(self):
+        ok, detail, _hint = allow_firewall()
+        self.fw_last_detail = detail          # 托盘把它写进气泡，别只说"失败了"
+        boot_log("托盘修复防火墙：%s（%s）" % ("成功" if ok else "失败", detail))
+        return ok
 
     def quit_all(self):
         # 单进程：托盘就是服务，退托盘等于停服务
         threading.Timer(0.3, lambda: os._exit(0)).start()
 
 
-def _refresh_autostart_lnk(lnk: str) -> bool:
-    """建启动文件夹快捷方式。用 PowerShell 一行搞定，避免引 pywin32。"""
-    target = sys.executable if _COMPILED else sys.executable
-    args = "" if _COMPILED else '"%s" --quiet' % os.path.abspath(__file__)
-    ps = (
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('%s');"
-        "$s.TargetPath='%s';$s.Arguments='%s';$s.WorkingDirectory='%s';"
-        "$s.WindowStyle=7;$s.Save()"
-    ) % (lnk.replace("'", "''"), target.replace("'", "''"),
-         args.replace("'", "''"), HERE.replace("'", "''"))
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "DropToWin"
+STARTUP_DIR = os.path.join(os.environ.get("APPDATA", ""),
+                           r"Microsoft\Windows\Start Menu\Programs\Startup")
+
+
+def _autostart_cmd() -> str:
+    """写进 Run 键的命令行。带 --quiet：开机时只起服务，不弹浏览器。
+
+    必须用 _exe_path()，不能用 sys.executable —— 打包后那是个临时目录里的
+    python.exe，重启就没了，自启等于没设。
+    """
+    if _COMPILED:
+        return '"%s" --quiet' % _exe_path()
+    return '"%s" "%s" --quiet' % (sys.executable, os.path.abspath(__file__))
+
+
+def _run_key_get() -> str:
+    import winreg
     try:
-        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                       capture_output=True, timeout=20,
-                       creationflags=0x08000000)
-    except Exception:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            v, _ = winreg.QueryValueEx(k, RUN_VALUE)
+            return str(v or "")
+    except OSError:
+        return ""
+
+
+def _run_key_set(on: bool) -> bool:
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, RUN_VALUE, 0, winreg.REG_SZ, _autostart_cmd())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_VALUE)
+                except FileNotFoundError:
+                    pass
+        return True
+    except FileNotFoundError:
+        return True          # 键不存在，等于本来就没有自启
+    except Exception as exc:                       # noqa: BLE001
+        boot_log("写开机自启失败：%r" % (exc,))
         return False
-    return os.path.isfile(lnk)
+
+
+def _drop_legacy_autostart() -> None:
+    """老版本用启动文件夹放 .lnk/.vbs，升级后要一起清掉，不然开机会起两份。"""
+    for name in ("DropToWin.lnk", "DropToWin.vbs"):
+        fp = os.path.join(STARTUP_DIR, name)
+        if os.path.isfile(fp):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
 
 
 def _wake_existing() -> bool:
@@ -3837,10 +5163,77 @@ def _bind_server(timeout: float = 12.0):
             time.sleep(0.4)
 
 
+def _port_open(port: int) -> bool:
+    s = socket.socket()
+    s.settimeout(0.4)
+    try:
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    finally:
+        s.close()
+
+
+def _terminate_pid(pid: int) -> bool:
+    """用 TerminateProcess 结束进程。
+
+    不走 taskkill：那是个外部 exe，火绒的「程序调用系统进程」规则会拦，
+    而这一拦，卸载就变成"进程还在 → 文件锁着 → 卸不干净"。
+    """
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_uint]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.TerminateProcess.restype = ctypes.c_bool
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_bool
+        h = k32.OpenProcess(0x0001, False, int(pid))   # PROCESS_TERMINATE
+        if not h:
+            return False
+        try:
+            return bool(k32.TerminateProcess(h, 1))
+        finally:
+            k32.CloseHandle(h)
+    except Exception as exc:                       # noqa: BLE001
+        boot_log("结束进程 %s 失败：%r" % (pid, exc))
+        return False
+
+
+def do_stop() -> int:
+    """让正在跑的实例干净退出。安装 / 升级 / 卸载都走这里。
+
+    顺序：先请求 /api/quit（它会连带把托盘一起退掉）→ 等端口释放 →
+    还没退就 TerminateProcess。全程不调用 taskkill / powershell。
+    """
+    boot_log("--stop：请求退出")
+    try:
+        urllib.request.urlopen("http://127.0.0.1:%d/api/quit" % PORT,
+                               timeout=2).read()
+    except Exception:
+        pass
+    end = time.time() + 6
+    while time.time() < end:
+        if not _port_open(PORT):
+            break
+        time.sleep(0.3)
+    left = []
+    if _port_open(PORT):
+        left += _pids_on_port(PORT)
+    if _port_open(8897):
+        left += _pids_on_port(8897)                # 脚本版 watchdog 的锁端口
+    for pid in set(left):
+        if pid and pid != os.getpid():
+            boot_log("--stop：结束 pid=%s" % pid)
+            _terminate_pid(pid)
+    return 0
+
+
 def main():
     boot_log("--- 启动 --- 编译版=%s 端口=%d 目录=%s 参数=%s"
              % (_COMPILED, PORT, HERE, " ".join(sys.argv[1:]) or "(无)"))
     _load_sync_state()
+    # 只读 config.json 里上次的防火墙结论 —— 启动阶段绝不调用 netsh。
+    # （1.0.4 在这里起了个每 30 秒跑 netsh 的线程，正是火绒反复弹窗的来源。）
+    _fw_init()
 
     ip = lan_ip()
     quiet = "--quiet" in sys.argv
@@ -3850,7 +5243,14 @@ def main():
     # 已经在跑了：把已有实例的面板唤起来，自己悄悄退场。
     # 不这么做的话，用户再双击一次 exe 就是「端口被占 → 进程直接死」，看着像没反应。
     if not restarting and _wake_existing():
-        boot_log("已有实例在跑，唤出它的面板后退出")
+        # 例外：刚装完第一次双击，用户要看的是配置向导。
+        # 原来这里直接 return —— 只要服务已经在跑（开机自启、上次没退），
+        # 向导就永远弹不出来，表现就是"有时候装了没反应"。
+        if not quiet and not os.path.exists(WELCOMED):
+            boot_log("已有实例在跑，但还没看过向导，补弹一次")
+            threading.Timer(0.5, lambda: _open_wizard_then_mark(ip, PORT)).start()
+        else:
+            boot_log("已有实例在跑，唤出它的面板后退出")
         return
 
     print("=" * 52)
@@ -3874,6 +5274,20 @@ def main():
         httpd = _bind_server()
     except Exception as exc:
         boot_log("绑定端口 %d 失败：%r" % (PORT, exc))
+        # 双击启动时没有控制台，raise 出去就是"什么都没发生"。
+        # 这里必须把原因说出来，否则用户只会以为软件坏了。
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                "端口 %d 被别的程序占用了（最常见的是上一个 DropToWin 没退干净）。\n\n"
+                "可以：\n"
+                "1. 等 10 秒再双击一次\n"
+                "2. 在任务管理器里结束 DropToWin.exe 再试\n"
+                "3. 重启电脑\n\n"
+                "详细记录：\n%s" % (PORT, BOOT_LOG),
+                "随手传 · 启动失败", 0x10)
+        except Exception:                          # noqa: BLE001
+            pass
         raise
     boot_log("端口 %d 已绑定" % PORT)
 
@@ -3898,23 +5312,123 @@ def main():
             # 首次运行默认开自启：新用户最容易犯的错就是关机后忘了双击，
             # 第二天以为软件坏了。想关就在面板里取消勾选。
             if _COMPILED:
-                try:
-                    _TrayHost().set_autostart(True)
-                except Exception as exc:
-                    print(f"  开启自启失败: {exc}")
-            threading.Timer(0.8, lambda: _open_wizard(ip, PORT)).start()
+                ok = _TrayHost().set_autostart(True)
+                boot_log("首次运行，写开机自启：%s" % ("成功" if ok else "失败"))
+                if not ok:
+                    print("  开机自启没设上（不影响使用，面板里可以再勾）")
+            threading.Timer(0.8, lambda: _open_wizard_then_mark(ip, PORT)).start()
             boot_log("首次运行，1 秒后打开向导")
-            try:
-                with open(WELCOMED, "w", encoding="utf-8") as f:
-                    f.write(datetime.datetime.now().isoformat(timespec="seconds"))
-            except OSError:
-                pass
 
     try:
         with httpd:
             httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止。")
+
+
+def do_selftest(ui: bool = True) -> int:
+    """打包后自检：把「只有 exe 才会坏的那几样」挨个跑一遍。
+
+    用法：`DropToWin.exe --selftest`（加 `--no-ui` 不弹窗）。
+    刻意不碰托盘和浏览器，所以可以无人值守跑。结果同时写进 启动.log，
+    出问题时把日志发过来就行，不用猜。
+    """
+    boot_log("=== 自检开始 v%s 编译版=%s ===" % (VERSION, _COMPILED))
+    rows = []
+
+    def chk(name, fn):
+        try:
+            ok, detail = fn()
+        except Exception as exc:                   # noqa: BLE001
+            ok, detail = False, "%r" % (exc,)
+        rows.append((name, bool(ok), detail))
+        boot_log("自检 %-14s %s  %s" % (name, "通过" if ok else "失败", detail))
+
+    def _child():
+        # 这条专抓「从资源管理器双击 → 没有控制台 → 子进程句柄无效」。
+        # 用 cmd echo，不碰 netsh：netsh 会触发火绒「调用系统进程」弹窗，
+        # 自检不该反过来吓用户。
+        r = _spawn(["cmd.exe", "/c", "echo ok"], timeout=10)
+        return (r.returncode == 0 and b"ok" in (r.stdout or b"")), \
+            "cmd rc=%d，%d 字节输出" % (r.returncode, len(r.stdout or b""))
+
+    def _fw():
+        # 自检**不探测**（探测=起 netsh=弹窗）。只报告 config 里的结论。
+        st = _FW["state"]
+        if st is True:
+            return True, "记录：已放行（%s）" % _FW["detail"]
+        if st is False:
+            return True, "记录：没放行（%s）" % _FW["detail"]
+        return True, "未验证（不影响使用；启动不探测）"
+
+    def _port():
+        s = socket.socket()
+        try:
+            s.bind(("0.0.0.0", PORT))
+            return True, "端口 %d 空闲" % PORT
+        except OSError:
+            owners = _pids_on_port(PORT)
+            return bool(owners), "端口被占用（pid=%s，应该就是正在跑的服务）" % owners
+        finally:
+            s.close()
+
+    def _page():
+        html = render_wizard_page(lan_ip(), PORT)
+        return len(html) > 2000 and "配置向导" in html, "%d 字节" % len(html)
+
+    def _qr():
+        svg = qr_svg("http://%s:%d/" % (lan_ip(), PORT))
+        return "<svg" in svg, "%d 字节" % len(svg)
+
+    def _log():
+        return os.path.isfile(BOOT_LOG), BOOT_LOG
+
+    def _paths():
+        ok = os.path.isdir(BASE_DIR) and all(os.path.isdir(d) for d in SHARE_DIRS)
+        return ok, "程序目录=%s 数据目录=%s 日志=%s" % (HERE, BASE_DIR, LOG_DIR)
+
+    def _autostart():
+        try:
+            cmd = _run_key_get()
+        except Exception:                          # noqa: BLE001
+            cmd = ""
+        if not cmd:
+            return True, "没有设置自启（跳过）"
+        m = re.search(r'"([^"]+\.exe)"', cmd) or re.search(r"(\S+\.exe)", cmd)
+        path = m.group(1) if m else ""
+        return (bool(path) and os.path.isfile(path)), "指向 %s" % (path or cmd)
+
+    chk("子进程", _child)
+    chk("防火墙探测", _fw)
+    chk("端口", _port)
+    chk("向导页面", _page)
+    chk("二维码", _qr)
+    chk("写日志", _log)
+    chk("目录", _paths)
+    chk("自启路径", _autostart)
+
+    passed = sum(1 for _, ok, _ in rows if ok)
+    total = len(rows)
+    head = "自检通过 %d/%d" % (passed, total)
+    boot_log("=== 自检结束：%s ===" % head)
+    print()
+    print("=" * 46)
+    print("  " + head)
+    print("=" * 46)
+    for name, ok, detail in rows:
+        print("  [%s] %-12s %s" % ("OK" if ok else "!!", name, detail))
+
+    if ui:
+        body = "\n".join("%s %s：%s" % ("✓" if ok else "✗", n, d)
+                         for n, ok, d in rows)
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None, head + "\n\n" + body + "\n\n详细记录：\n" + BOOT_LOG,
+                "随手传 · 自检",
+                0x40 if passed == total else 0x30)
+        except Exception:
+            pass
+    return 0 if passed == total else 1
 
 
 if __name__ == "__main__":
@@ -3924,9 +5438,48 @@ if __name__ == "__main__":
     # 给安装脚本用：把新手向导弹成窗口（和 exe 双击时一致的形态）
     if len(sys.argv) >= 2 and sys.argv[1] == "--open-wizard":
         _open_wizard(lang=(sys.argv[2] if len(sys.argv) > 2 else ""))
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--restart":
+        # 给「重启服务.vbs」/ 安装脚本用
+        sys.exit(do_restart())
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--fwcheck":
+        # 唯一会主动跑 netsh 的入口：用户/支持人员显式要求"查一下"。
+        # 平时启动、健康检查、托盘都不会调它。
+        st, detail = _probe_firewall()
+        print("防火墙：%s  %s" % ("已放行" if st is True else
+                                  ("没放行" if st is False else "查不到"), detail))
+        sys.exit(0 if st is not None else 1)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--selftest":
+        # 打包后自检：专抓"只有 exe 才会坏"的几类问题
+        sys.exit(do_selftest(ui="--no-ui" not in sys.argv))
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--cleanup-autostart":
+        sys.exit(do_cleanup_autostart())
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--first-run":
+        # 脚本版安装器用：打开四步向导，成功才写 .welcomed
+        sys.exit(0 if _open_wizard_then_mark(lan_ip(), PORT) else 1)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--fwdrop":
+        # D2 版卸载：只删防火墙规则（一次 UAC）
+        sys.exit(do_fwdrop())
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--stop":
+        # 安装 / 升级 / 卸载都先调这个：不 taskkill、不弹火绒
+        sys.exit(do_stop())
     elif len(sys.argv) >= 2 and sys.argv[1] == "--uninstall":
-        sys.exit(do_uninstall(dry="--dry-run" in sys.argv,
-                              ui="--no-ui" not in sys.argv))
+        # 卸载失败绝不能静默：exe 没有控制台，异常栈谁都看不见，只表现为
+        # "点了卸载，然后什么都没有"。所以异常写日志 + 弹窗。
+        try:
+            code = do_uninstall(dry="--dry-run" in sys.argv,
+                                ui="--no-ui" not in sys.argv,
+                                deep="--deep" in sys.argv)
+        except Exception:
+            import traceback
+            tb = traceback.format_exc()
+            boot_log("卸载失败：\n" + tb)
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    None, "卸载时出错了：\n\n" + tb[-700:], "随手传 · 卸载失败", 0x10)
+            except Exception:
+                pass
+            code = 1
+        sys.exit(code)
     # 排查「窗口复用不生效」用：列出资源管理器窗口和它们所在的文件夹
     elif len(sys.argv) >= 3 and sys.argv[1] == "--check-windows":
         folder = sys.argv[2]

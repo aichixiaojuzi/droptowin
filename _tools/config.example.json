@@ -1,6 +1,7 @@
 {
   "base_dir": "D:\\iPhone",
   "port": 8899,
+  "advertise_ip": "",
   "heic_to_jpg": true,
   "open_folder": true,
   "shortcuts": [

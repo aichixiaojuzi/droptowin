@@ -1,8 +1,8 @@
-# DropToWin
+# 随手传 · DropToWin
 
 > Send files, photos and clipboard text between an iPhone and a Windows PC over your local network. No cloud, no account, no app to install on the phone.
 
-[中文](README.md) · [Config example](_tools/config.example.json) · v1.0.2
+[中文](README.md) · [Config example](_tools/config.example.json) · v1.1.0
 
 | Phone web page: open and go | Files copied on the PC, downloadable on the phone |
 |---|---|
@@ -52,11 +52,21 @@ pip install pillow pillow-heif
 
 ## Install
 
+**EXE build (no Python needed)**
+
+1. Run `DropToWin-Setup-<version>.exe`
+2. Keep the default folder (`%LOCALAPPDATA%\DropToWin`) unless you have a reason not to
+3. Tick "Launch" when it finishes - the setup wizard opens on first run
+
+The installer creates `收件箱` / `文本`, registers an entry under Settings > Apps, and never asks for administrator rights. Do **not** install into `C:\Program Files`: it needs admin and the folder is not writable, so the inbox would break.
+
+**Script build (needs Python 3.9+)**
+
 1. Download and unzip anywhere, e.g. `D:\iPhone`
 2. Double-click `_tools\install.bat`
 3. Pick a folder for received files (defaults to `D:\iPhone`) and let it finish
 
-The installer creates the data folders, writes `config.json`, opens firewall port 8899, sets up auto-start, starts the service, and opens a setup page.
+The installer creates the data folders, writes `logs\config.json`, sets up auto-start and starts the service, then opens the four-step wizard. It does **not** touch the firewall: the first time the service listens, Windows shows its own "allow access" prompt — tick **Private only**. Public would let anyone on the same network reach port 8899; only tick it for a phone hotspot.
 
 When it finishes, the console prints the address for your phone plus a **QR code** - scan it or type the address, either works.
 
@@ -70,15 +80,18 @@ When it finishes, the console prints the address for your phone plus a **QR code
 Preview what it would do without changing anything:
 
 ```
-install.bat -DryRun
+install.bat --dry-run
 ```
 
-The installer follows your system language; you can also force it:
+Install somewhere else, or skip the firewall step:
 
 ```
-install.bat -Lang en
-install.bat -Lang zh
+install.bat --dir D:\DropToWin
+install.bat --no-firewall
 ```
+
+> Since 1.1.0 the installer is pure Python: no PowerShell, no `.vbs` in the Startup
+> folder (auto-start now goes to `HKCU\...\Run`). Only the firewall step asks for UAC.
 
 ---
 
@@ -135,7 +148,6 @@ Setup (the `/setup` page walks you through it):
 |---|---|
 | `收件箱\` (Inbox) | Files and photos sent from the phone |
 | `文本\` (Text) | Text pushed from the phone, archived as a daily md file |
-| `发给我\` (SendTo) | Drop files here to make them downloadable on the phone |
 
 When files arrive:
 
@@ -148,12 +160,13 @@ Add `"open_folder": false` to `config.json` to receive files quietly.
 
 ## Configuration
 
-`_tools\config.json` is optional — every field falls back to a default:
+`logs\config.json` is optional — every field falls back to a default:
 
 ```json
 {
   "base_dir": "D:\\iPhone",
   "port": 8899,
+  "advertise_ip": "",
   "heic_to_jpg": true,
   "open_folder": true,
   "shortcuts": [
@@ -174,20 +187,32 @@ Add `"open_folder": false` to `config.json` to receive files quietly.
 | `base_dir` | Data folder; defaults to the parent of the program folder |
 | `port` | Defaults to 8899 |
 | `heic_to_jpg` | Save a JPG copy of every HEIC photo, defaults to `true`; set `false` to keep HEIC only |
+| `advertise_ip` | Address used for the phone. If TUN/VPN makes the app pick `198.18.x`, pin it here, e.g. `192.168.1.10` |
 | `open_folder` | Pop up Explorer with the new file selected, defaults to `true`; set `false` for silent delivery |
 | `shortcuts` | Add buttons on the setup page; `name` must match the real shortcut name on the phone |
 | `name_en` / `note_en` | Optional English text; falls back to Chinese |
 | `url_en` | Optional iCloud link of the English-named shortcut; used when the setup page is in English, falls back to `url` |
+| `shortcuts_pin` | Set to `true` to leave `shortcuts` completely alone, see below |
 
 Restart the service after editing `shortcuts` — config is read once at startup.
+
+**Shortcut links update themselves.** On every start the app reads `config.default.json` next to the program (`app\config.default.json`) and swaps out any link in `config.json` that still points at `icloud.com/shortcuts`. When a shortcut is replaced, installing a new version is enough — no manual edit.
+
+Entries you pointed somewhere else (a self-hosted URL, say) are left alone. To freeze the whole `shortcuts` block, add `"shortcuts_pin": true`.
 
 ---
 
 ## Uninstall
 
-Double-click `_tools\uninstall.bat`. It stops the service (watchdog included), removes the
-auto-start entry, removes the firewall rule, then asks whether to delete
-`收件箱 / 文本 / 发给我` and `config.json` too (**kept by default**).
+- **EXE build**: Settings > Apps > 随手传 · DropToWin > Uninstall (Control Panel works too).
+  The install folder also has `卸载随手传 · DropToWin.lnk`, which does the same thing. No admin prompt.
+- **Script build**: double-click `_tools\uninstall.bat`.
+
+Both stop the service and tray, remove the auto-start entry, then delete the program files.
+
+`收件箱` and `文本` are **always kept**; `config.json` lives in `logs\` and goes away with it.
+The result window self-checks (process / port / auto-start / files) and only says
+"uninstalled" when all four pass.
 
 Or from a terminal:
 
@@ -209,18 +234,23 @@ Packaged build: `DropToWin.exe --uninstall`, or still double-click `uninstall.ba
 
 **Files never arrive**
 
-Check `_tools\access.log` for `POST /api/file` at that time:
+Check `logs\access.log` for `POST /api/file` at that time:
 
 - Present → the PC got it, look in `收件箱\`
 - Absent → the phone never sent it; check the IP inside the shortcuts
 
-**"Windows Script Host / permission denied / 800A0046" after boot**
+**Service is not running after boot**
 
-Antivirus blocked the auto-start script. Since 1.0.1 it retries silently: no dialog, just an `[auto-start]` line in `_tools\watchdog.log`. Check there; to start the service immediately, double-click `_tools\start.vbs`.
+Since 1.1.0 auto-start lives in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+(value `DropToWin`); no `.vbs` is dropped into the Startup folder any more.
+If it did not start, check Task Manager for `pythonw.exe`; if antivirus blocked it,
+whitelist `pythonw.exe` and `_tools\watchdog.py`. To start it right now,
+double-click `重启服务.vbs`.
 
 **Service will not start**
 
-Read `_tools\droptowin.out` — empty when healthy, real tracebacks when not.
+Read `logs\DropToWin-启动.log` and `_tools\watchdog.log` — the first one has a few
+startup lines when healthy, real tracebacks when not.
 
 **After switching Wi-Fi or rebooting the router**
 
@@ -249,71 +279,12 @@ rules:
 - Traffic is plain HTTP. Do not sync passwords or one-time codes
 
 ---
-
-## How it works
-
-```
-iPhone Safari / Shortcuts
-        │  HTTP (LAN)
-        ▼
-droptowin.py     ← HTTP server on 0.0.0.0:8899
-        │
-        ├─ writes the Windows clipboard (ctypes, CF_UNICODETEXT)
-        ├─ reads the Windows clipboard (text / copied file paths / image via Pillow)
-        └─ saves uploads into base_dir, fixing the extension and converting HEIC
-```
-
-| Endpoint | Method | Purpose |
-|---|---|---|
-| `/` | GET | Phone web page |
-| `/setup` | GET | Setup wizard |
-| `/api/file?name=` | POST | Upload (raw body, chunked supported) |
-| `/api/file64?name=` | POST | Upload (Base64 in JSON) |
-| `/api/text` | POST | Write text to the PC clipboard |
-| `/api/clipboard` | GET | Read the PC clipboard (text / image / files) |
-| `/api/clipboard/sync` | POST | Two-way sync |
-| `/api/list` | GET | Shared files, grouped by folder |
-| `/download?path=` | GET | Download a shared file |
-| `/clip/img.png` | GET | Image from the PC clipboard |
-| `/clip/file?i=&s=` | GET | Download a file copied on the PC |
-
-**Why Base64 for uploads**: in Shortcuts, a "File" request body cannot bind to the repeat item, so multi-file uploads send the same file every time. Base64 in a JSON field sidesteps it, at +33% size.
-
-**Why the extension is sniffed**: the Shortcuts "Name" field has no extension. The server reads magic bytes to determine the real type (docx/xlsx/pptx via the zip index, HEIC/JPEG/PNG/PDF via headers), which beats trusting Content-Type.
-
-**Why HEIC is converted on the server**: a photo sent from WeChat as "Original" is HEIC, and by the time it reaches Shortcuts the item type is "File" with no extension at all (observed `name=4281`), so the shortcut cannot tell what it is. The server therefore converts after saving: once the magic bytes say HEIC, it writes a JPG with the same name (EXIF orientation applied, quality 92) and keeps the original. Photos shared straight from the library are already converted by the shortcut, so they are not converted twice. Requires `pillow-heif`, see "Optional dependencies" above.
-
-**Why text cannot be selected**: `user-select:none` is global, with exceptions for clipboard text, inputs and file names.
-
 ---
 
-## Development
+## For developers
 
-The whole server is one file, `_tools\droptowin.py` (just over 2000 lines):
-
-| Part | Contents |
-|---|---|
-| Header | config loading, paths, logging, clipboard helpers |
-| `PAGE` | Phone web page |
-| `SETUP_PAGE` | Setup wizard (with the confetti easter egg) |
-| `Handler` | HTTP routing and all endpoints |
-| `render_setup_page()` | Injects IP and shortcut buttons |
-| `sniff_ext()` / `fix_ext()` | Recover the extension from magic bytes (docx/xlsx/pptx also check the zip index) |
-| `heic_to_jpg()` | Save a JPG copy of a HEIC, silently on failure |
-| `schedule_alert()` / `_reveal()` | Arrival notification and window reveal |
-
-UI text is bilingual: `PAGE` uses a JS dictionary `T{key:{zh,en}}`, `SETUP_PAGE` uses `data-i18n` plus a hidden English block. Language priority: `?lang=` → `localStorage.dtw_lang` → browser language.
-
-Build a single exe with **Nuitka** (not PyInstaller — its bootloader triggers far more antivirus false positives). The path branch in the script handles both Nuitka's `__compiled__` and PyInstaller's `sys.frozen`:
-
-```cmd
-pip install nuitka
-python -m nuitka --onefile --windows-console-mode=disable ^
-  --include-package=PIL --include-package=pillow_heif ^
-  --output-filename=DropToWin.exe droptowin.py
-```
-
-The result is `DropToWin.exe`; the data folder is the parent of wherever the exe sits.
+See `DEVELOPMENT.md` in the repository root for the project layout, HTTP API and
+building instructions.
 
 ---
 

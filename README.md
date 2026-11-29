@@ -2,7 +2,7 @@
 
 > 在 iPhone 和 Windows 之间传文件、照片、剪贴板文字。全程走局域网，不经过任何云服务，没有账号，不装手机 App。
 
-[English](README.en.md) · [配置示例](_tools/config.example.json) · v1.0.2
+[English](README.en.md) · [配置示例](_tools/config.example.json) · v1.1.0
 
 | 手机网页：打开就能收发 | 电脑上复制的文件，手机上直接下载 |
 |---|---|
@@ -51,15 +51,31 @@ pip install pillow pillow-heif
 
 ## 安装
 
+### EXE 版（推荐，不需要 Python）
+
+1. 双击 `DropToWin-Setup-<版本>.exe`
+2. 选安装位置（默认 `C:\Users\<你>\AppData\Local\DropToWin`，直接下一步就行）
+3. 装完勾「立即启动」，会弹出配置向导
+
+安装包会建好 `收件箱`、`文本`，并在「设置 → 应用」里注册卸载项。**不需要管理员权限，也不改系统设置。**
+
+> 不要装到 `C:\Program Files`：那里要管理员权限，而且程序目录不可写，
+> `收件箱`/`logs` 会没法写。默认目录就是最合适的。
+
+### 脚本版（需要 Python 3.9+）
+
 1. 下载本项目，解压到任意位置，例如 `D:\iPhone`
-2. 双击 `_tools\install.bat`
+2. 双击最外层的 `安装.bat`
 3. 按提示选一个保存接收文件的文件夹（默认 `D:\iPhone`），等它跑完
 
-安装脚本会自动完成：创建 `收件箱 / 文本 / 发给我` 三个目录、写 `config.json`、放行防火墙 TCP 8899、配置开机自启、启动服务，最后打开一个配置页。
+安装脚本会自动完成：创建 `收件箱 / 文本` 两个目录、写 `logs\config.json`、配置开机自启、启动服务，最后打开四步向导。**不再主动改防火墙** —— 服务第一次监听时，Windows 会自己弹「是否允许访问」，**只勾「专用网络」就够**。公用网络会让同一 Wi-Fi 下的其他人也能访问 8899，只有手机热点被识别为公用时才临时勾选。
+
+> **不再提供绿色版 exe。** EXE 只通过安装包分发；脚本版仍是解压即用的 zip。
 
 装完控制台会打印手机访问地址和一个**二维码**，手机扫码或手动输入都能打开。
 
-> **杀毒软件会拦，这是正常的。** 火绒、360 会把「脚本启动 pythonw、改防火墙、写开机自启」当成可疑行为，装的时候连弹三四个询问框，**一路点「允许」**才能装完；点「阻止」服务就起不来。
+> **杀毒软件可能会问一句。** 火绒、360 对「脚本启动 pythonw、写开机自启」比较敏感，
+> 可能弹一两次询问，点「允许」即可；点「阻止」服务就起不来。
 > 想把提示彻底消掉：在杀软里把 `pythonw.exe`、`_tools\droptowin.py`、`_tools\watchdog.py` 加进白名单。
 
 | | |
@@ -69,15 +85,17 @@ pip install pillow pillow-heif
 想先看看它要做什么、但不实际改动：
 
 ```
-install.bat -DryRun
+安装.bat --dry-run
 ```
 
-安装界面跟随系统语言（中文系统出中文，其余出英文），也可以强制指定：
+想装到别的目录：
 
 ```
-install.bat -Lang en
-install.bat -Lang zh
+安装.bat --dir D:\DropToWin
 ```
+
+> 1.1.0 起安装器改成纯 Python：不调用 PowerShell、不往「启动」目录写 `.vbs`、
+> 也不再抢着改防火墙。自启统一写 `HKCU\...\Run`，**安装全程不弹 UAC**。
 
 ---
 
@@ -91,7 +109,7 @@ Safari 打开安装完成后显示的地址，例如 `http://192.168.1.10:8899`�
 
 - 看电脑剪贴板：文字可一键复制，图片可长按存到相册，复制过的文件可逐个下载
 - 发文件给电脑：选照片或任意文件
-- 下载电脑上的文件：按 `收件箱 / 文本 / 发给我` 分文件夹列出
+- 下载电脑上的文件：按 `收件箱 / 文本` 分文件夹列出
 
 页面中英双语，默认跟随浏览器语言，右上角可以手动切换。
 
@@ -134,7 +152,6 @@ Safari 打开安装完成后显示的地址，例如 `http://192.168.1.10:8899`�
 |---|---|
 | `收件箱\` | 手机传来的文件、照片 |
 | `文本\` | 推送过来的文字，按日期存成 md |
-| `发给我\` | 想让手机下载的文件，丢进来即可 |
 
 收到文件时：
 
@@ -147,12 +164,13 @@ Safari 打开安装完成后显示的地址，例如 `http://192.168.1.10:8899`�
 
 ## 配置文件
 
-`_tools\config.json` 不存在时全部用默认值。存在的字段会覆盖默认：
+`logs\config.json` 不存在时全部用默认值。存在的字段会覆盖默认：
 
 ```json
 {
   "base_dir": "D:\\iPhone",
   "port": 8899,
+  "advertise_ip": "",
   "heic_to_jpg": true,
   "open_folder": true,
   "shortcuts": [
@@ -172,38 +190,64 @@ Safari 打开安装完成后显示的地址，例如 `http://192.168.1.10:8899`�
 |---|---|
 | `base_dir` | 数据目录，不填则用「程序目录的上一级」 |
 | `port` | 端口，默认 8899 |
+| `advertise_ip` | 手机该用的地址。开了 TUN/VPN 后地址被识别成 `198.18.x` 时，在这里钉死，例如 `192.168.1.10` |
 | `heic_to_jpg` | HEIC 照片落盘后自动另存一份 JPG，默认 `true`；设 `false` 就只保留 HEIC |
 | `open_folder` | 收到文件后自动弹资源管理器并选中文件，默认 `true`；设 `false` 就安静收下 |
 | `shortcuts` | 配置页上的安装按钮；`name` 要和手机上中文指令的真实名字一致 |
 | `name_en` / `note_en` | 可选的英文文案，不填则沿用中文 |
 | `url_en` | 可选的英文版指令链接；配置页切到英文时按钮会指向它，不填则沿用 `url` |
+| `shortcuts_pin` | 设 `true` 就完全不动 `shortcuts`，见下 |
 
 改完 `shortcuts` 需要重启服务（配置只在启动时读一次）。
+
+**快捷指令链接会自动更新**：程序每次启动都会拿安装目录里的 `config.default.json`（`app\config.default.json`）当基准，把 `config.json` 里那些**还指向 `icloud.com/shortcuts` 的旧链接**换成新的——指令失效时只要装个新版本就好，不用手动改配置。
+
+自己改成别的地址（比如自建接口）的条目不会被顶掉；想彻底锁死整个 `shortcuts`，就加 `"shortcuts_pin": true`。
 
 目录结构：
 
 ```
-iPhone\
+随手传 · DropToWin-v1.1.0\
+├─ 安装.bat               安装入口（双击这个）
+├─ 重启服务.vbs           服务挂了就双击它
+├─ 卸载.bat               卸载入口（双击）
+├─ 使用说明.txt           一页纸操作流程
 ├─ README.md  README.en.md  LICENSE
-├─ 收件箱\  文本\  发给我\  ← 数据
+├─ 收件箱\  文本\           ← 数据
+├─ logs\                  运行日志 + config.json（卸载时随程序一起删）
+├─ docs\                  截图
 └─ _tools\
    ├─ droptowin.py          服务主程序（HTTP + 剪贴板 + 文件落盘）
    ├─ watchdog.py          守护进程，服务挂了自动拉起
-   ├─ install.bat          安装入口（双击）
-   ├─ install.ps1          安装的实际逻辑（防火墙 / 自启 / 配置）
-   ├─ start.vbs            手动启动（无窗口）
+   ├─ install.bat          安装的实际入口（安装.bat 调它）
+   ├─ install.py           安装逻辑（建目录 / 自启 / 起服务 / 打开向导）
+   ├─ start.vbs            只启动（不管重启，重启走上面的 重启服务.vbs）
    ├─ allow-firewall.bat   单独放行防火墙（备用）
-   ├─ uninstall.bat        卸载入口（双击）
-   ├─ config.example.json  参考用，复制成 config.json 再改
-   └─ config.json          本机配置（不进仓库）
+   ├─ uninstall.bat        卸载的实际入口（卸载.bat 调它）
+   └─ config.example.json  参考用，复制成 ..\logs\config.json 再改
 ```
 
 ---
 
 ## 卸载
 
-双击 `_tools\uninstall.bat`，会依次：停掉服务（守护进程一起）→ 删开机自启 → 撤销防火墙规则 →
-问你要不要连 `收件箱 / 文本 / 发给我` 和 `config.json` 一起删（**默认保留**，删了找不回来）。
+- **EXE 版**：设置 → 应用 → 已安装的应用 → 随手传 · DropToWin → 卸载（控制面板里也能卸）。
+  安装目录里还有一个 `卸载随手传 · DropToWin.lnk`，双击效果一样。
+  全程不需要管理员权限，不会再弹 UAC。
+- **脚本版**：双击最外层的 `卸载.bat`。
+
+两条路都是：关开机自启 → 停掉服务和托盘 → 删除程序文件。
+
+**只删程序本身**，下面这些一律保留，不会问你、也不会动：
+
+```
+收件箱\   文本\
+```
+
+`config.json` 在 `logs\` 里，卸载时随程序一起删，不会留下。
+
+卸载窗口会逐项自检（进程 / 端口 / 自启 / 文件），四项都过了才显示「已卸载」；
+有没做成的会显示「卸载未完成」并列出原因，重启后可以再试一次。
 
 命令行也行：
 
@@ -212,31 +256,35 @@ python _tools\droptowin.py --uninstall            # 真删
 python _tools\droptowin.py --uninstall --dry-run  # 只打印会做什么，不动手
 ```
 
-exe 版同理：`DropToWin.exe --uninstall`，或者还是双击 `uninstall.bat`（它会自动找同目录的 exe）。
+exe 版同理：`DropToWin.exe --uninstall`。
 
 ## 排错
 
 **手机打不开网页**
 
 1. 确认手机和电脑在同一个局域网，IP 前三段相同
-2. 双击 `_tools\start.vbs`，等 15 秒再试
+2. 双击最外层的 `重启服务.vbs`，等 15 秒再试
 3. 看 `_tools\watchdog.log` 最后几行有没有「服务已恢复」
 4. 还不行就检查防火墙，双击 `_tools\allow-firewall.bat`
 
 **传了但电脑没收到**
 
-看 `_tools\access.log` 对应时间有没有 `POST /api/file`：
+看 `logs\access.log` 对应时间有没有 `POST /api/file`：
 
 - 有记录 → 电脑收到了，去 `收件箱\` 找
 - 没记录 → 手机没发出去，检查快捷指令里的 IP 是不是变了
 
-**开机后弹出「Windows Script Host / 没有权限 / 800A0046」**
+**开机后服务没起来**
 
-开机自启脚本被杀软拦了。1.0.1 起它改成静默重试：失败不再弹窗，只往 `_tools\watchdog.log` 写一行 `[auto-start]`。查原因看那里；想立刻拉起服务就双击 `_tools\start.vbs`。
+1.1.0 起自启写在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（值名 `DropToWin`），
+不再往「启动」目录放 `.vbs`。如果开机没起：先在任务管理器里看有没有 `pythonw.exe`；
+被杀软拦的话把 `pythonw.exe` 和 `_tools\watchdog.py` 加进白名单。
+想立刻拉起服务就双击最外层的 `重启服务.vbs`。
 
 **服务起不来**
 
-看 `_tools\droptowin.out`，正常时是空文件，崩溃时这里有真实报错。
+看 `logs\DropToWin-启动.log` 和 `_tools\watchdog.log`，正常时前者只有几行启动记录，
+崩溃时这里有真实报错。
 
 **换了 Wi-Fi 或路由器重启后**
 
@@ -265,73 +313,11 @@ rules:
 - 传输是明文 HTTP。别用它同步密码、验证码这类内容
 
 ---
-
-## 实现细节
-
-```
-iPhone Safari / 快捷指令
-        │  HTTP（局域网）
-        ▼
-droptowin.py     ← HTTP 服务 0.0.0.0:8899
-        │
-        ├─ 写 Windows 剪贴板（ctypes，CF_UNICODETEXT）
-        ├─ 读 Windows 剪贴板（文字 / 复制的文件路径 / 图片，图片走 Pillow）
-        └─ 文件落盘到 base_dir，顺手按魔数补扩展名、HEIC 转 JPG
-```
-
-主要接口：
-
-| 接口 | 方法 | 用途 |
-|---|---|---|
-| `/` | GET | 手机端网页 |
-| `/setup` | GET | 配置向导页 |
-| `/api/file?name=` | POST | 上传文件（raw body，支持 chunked） |
-| `/api/file64?name=` | POST | 上传文件（Base64 走 JSON） |
-| `/api/text` | POST | 文本写入电脑剪贴板 |
-| `/api/clipboard` | GET | 读电脑剪贴板（文本 / 图片 / 文件） |
-| `/api/clipboard/sync` | POST | 双向同步，返回手机剪贴板应变成的内容 |
-| `/api/list` | GET | 按文件夹分组列出共享目录 |
-| `/download?path=` | GET | 下载共享目录里的文件 |
-| `/clip/img.png` | GET | 电脑剪贴板里的图片 |
-| `/clip/file?i=&s=` | GET | 下载电脑剪贴板里复制的文件 |
-
-**为什么用 Base64 传文件**：iOS 快捷指令在「请求体 = 文件」时无法绑定循环项，多文件上传会每次都发同一个文件。改成 Base64 塞进 JSON 字段可以绕开，代价是体积 +33%。
-
-**为什么扩展名要猜**：快捷指令的「名称」属性不含扩展名。服务端读文件头魔数判断真实类型（docx/xlsx/pptx 靠 zip 内部目录、HEIC/JPEG/PNG/PDF 靠头字节），比 Content-Type 可靠。
-
-**为什么 HEIC 要在服务端转 JPG**：微信勾「原图」发出来的 iPhone 照片是 HEIC，到快捷指令手里时类型是「文件」、文件名连扩展名都没有（实测 `name=4281`），指令里根本判断不出来。所以转换放在落盘后：魔数认出 HEIC，就另存一份同名 JPG（按 EXIF 摆正方向、质量 92），原文件保留不删。相册直传的照片快捷指令已经转好，不会重复转。装了 `pillow-heif` 才生效，见上面「可选依赖」。
-
-**为什么页面用不了选中**：`user-select:none` 全局关闭，只放行剪贴板文字、输入框、文件名，避免误触选中整块界面。
-
 ---
 
-## 开发
+## 开发者
 
-主程序是单文件 `_tools\droptowin.py`，两千行出头：
-
-| 位置 | 内容 |
-|---|---|
-| 文件头 | 配置读取、路径常量、日志、剪贴板封装 |
-| `PAGE` | 手机端互传页面 |
-| `SETUP_PAGE` | 配置向导页（含彩纸彩蛋） |
-| `Handler` | HTTP 路由与所有接口 |
-| `render_setup_page()` | 注入 IP 和快捷指令按钮 |
-| `sniff_ext()` / `fix_ext()` | 按文件头魔数补扩展名（docx/xlsx/pptx 还看 zip 目录） |
-| `heic_to_jpg()` | HEIC 另存一份 JPG，失败静默 |
-| `schedule_alert()` / `_reveal()` | 文件到达提醒与自动开窗 |
-
-页面文案是双语的：`PAGE` 用 JS 词典 `T{key:{zh,en}}`，`SETUP_PAGE` 用 `data-i18n` + 隐藏的英文块。语言优先级：`?lang=` → `localStorage.dtw_lang` → 浏览器语言。
-
-打包成 exe 用 **Nuitka**（不是 PyInstaller —— 后者误报率高，VirusTotal 常见十几个引擎报毒）。脚本里的路径分支同时认 Nuitka 的 `__compiled__` 和 PyInstaller 的 `sys.frozen`：
-
-```cmd
-pip install nuitka
-python -m nuitka --onefile --windows-console-mode=disable ^
-  --include-package=PIL --include-package=pillow_heif ^
-  --output-filename=DropToWin.exe droptowin.py
-```
-
-产物在 `DropToWin.exe`，数据目录是 exe 所在文件夹的上一级。exe 体积比 PyInstaller 略大，但误报少得多。
+想改代码、自己打包、或者想知道那些坑怎么踩的，见仓库根目录的 `DEVELOPMENT.md`。
 
 ---
 

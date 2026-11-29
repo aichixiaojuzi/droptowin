@@ -383,15 +383,29 @@ def _system_dpi():
 
 
 def lan_ip():
-    """拿本机对外的局域网 IP。不真的发包，只为让系统选出默认网卡。"""
+    """兜底：拿本机局域网 IP。TUN 下默认路由是 198.18.x，要避开。
+
+    正常情况下 host.lan_ip() 会给出服务算好的地址；只有服务没起来时才走这里。
+    """
+    ip = ""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
+        ip = s.getsockname()[0]
     except Exception:
-        return "127.0.0.1"
+        ip = ""
     finally:
         s.close()
+    if ip and not ip.startswith(("198.18.", "198.19.")):
+        return ip
+    try:
+        for cand in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if cand.startswith(("127.", "169.254.", "198.18.", "198.19.")):
+                continue
+            return cand
+    except Exception:
+        pass
+    return ip or "127.0.0.1"
 
 
 def open_path(path):
@@ -579,6 +593,8 @@ class Tray:
 
         self.update_info = None       # {"ver":..,"asset":..,"page":..}
         self.update_state = "idle"    # idle / checking / ready / downloading / done
+        self._update_note = ""
+        self._update_note_until = 0.0
         self.dl_percent = 0
         self.dl_path = ""
         self._lock = threading.Lock()
@@ -590,6 +606,17 @@ class Tray:
         self._wndproc = WNDPROC(self._on_message)
 
     # ---------------- 小工具
+
+    def _note_text(self):
+        """检查更新的一次性结论（已是最新 / 连不上），过一会儿自己消失。"""
+        if time.time() > self._update_note_until:
+            return ""
+        return self._update_note
+
+    def _set_note(self, text, seconds=9):
+        """只改字段，界面由 WM_UPDATE 统一刷新 —— 这个方法会在后台线程里被调。"""
+        self._update_note = text
+        self._update_note_until = time.time() + seconds if text else 0.0
 
     def P(self, v):
         return int(round(v * self.s))
@@ -636,15 +663,39 @@ class Tray:
             gdi32.DeleteObject(brush)
 
     def _status_text(self):
-        return {"starting": "启动中", "ok": "服务运行中",
-                "down": "服务未响应"}.get(self.state, "未知")
+        # blocked = 服务在跑，但防火墙挡住了手机。
+        # ready = 服务就绪，但还没有手机连过（1.1.0 起不再后台探测防火墙，
+        #         "手机没连过"不等于坏了，用绿点 + 文字说明，别用黄点吓人）。
+        phone = self._phone()
+        return {"starting": "启动中",
+                "ok": "服务就绪 · 手机已连",
+                "ready": "服务就绪 · 手机未连",
+                "unverified": "服务在跑 · 等手机连一次",
+                "blocked": "服务在跑，但手机连不上",
+                "down": "服务未运行"}.get(self.state, "未知")
+
+    def _phone(self):
+        fn = getattr(self.host, "phone_seen", None)
+        try:
+            return bool(fn()) if fn else False
+        except Exception:
+            return False
 
     def _status_color(self):
-        return {"starting": C_AMBER, "ok": C_GREEN,
-                "down": C_RED}.get(self.state, C_GRAY)
+        return {"starting": C_AMBER, "ok": C_GREEN, "ready": C_GREEN,
+                "unverified": C_AMBER,
+                "blocked": C_AMBER, "down": C_RED}.get(self.state, C_GRAY)
+
+    def _ip(self):
+        """地址统一由主程序算（它认识 TUN/fake-ip），这里只做兜底。"""
+        fn = getattr(self.host, "lan_ip", None)
+        try:
+            return fn() if fn else lan_ip()
+        except Exception:
+            return lan_ip()
 
     def _url(self):
-        return "http://%s:%d" % (lan_ip(), self.host.port)
+        return "http://%s:%d" % (self._ip(), self.host.port)
 
     # ---------------- 最近接收
 
@@ -698,7 +749,7 @@ class Tray:
         L["help"] = (W - P(14) - P(18), y, W - P(14), y + P(18))
         y += P(18) + P(11)
 
-        if self.update_info:
+        if self.update_info or self._note_text():
             L["upd"] = (P(12), y, W - P(12), y + P(34))
             bw, bh = P(58), P(22)
             L["upd_btn"] = (W - P(12) - P(9) - bw,
@@ -711,9 +762,9 @@ class Tray:
         L["copy"] = (W - P(14) - P(42), y + P(4), W - P(14) - P(4), y + P(26))
         y += P(30) + P(12)
 
-        # 防火墙没放行 = 手机连不上，但面板上还是绿的（服务确实在跑）。
-        # 用户会以为坏了，所以这里给一条能点醒他、也能直接修的提示。
-        if self.net_ok is False:
+        # 只要不是"确认通"，就给一条能修的入口。
+        # 1.1.0 起不再后台探测，所以 None（未验证）也要能点 —— 否则新装的人没地方放行。
+        if self.net_ok is not True:
             L["fwrow"] = (P(12), y, W - P(12), y + P(27))
             y += P(27) + P(11)
 
@@ -745,7 +796,7 @@ class Tray:
 
         # 命中区一次算好，画和点共用，不允许两处坐标各写一遍
         self._hot = [(k, L[k]) for k in ("copy", "b1", "b2", "b3", "chk",
-                                         "upd_btn", "help", "fwrow")
+                                         "upd", "upd_btn", "help", "fwrow")
                      if k in L]
         return L
 
@@ -796,27 +847,28 @@ class Tray:
             self._text(mem, "?", hp, 12, C_TEXT, align=DT_CENTER, weight=500)
 
             # ---- 更新条
-            if self.update_info:
+            # 气泡会被系统通知/专注助手吞掉，用户点了「检查更新」什么都看不到，
+            # 所以结论必须落在面板上：发现新版 / 已是最新 / 连不上，三种都写清楚。
+            note = self._note_text()
+            if self.update_info or note:
                 ub = L["upd"]
                 self._round(mem, ub, C_BLUE_BG, 6)
-                self._text(mem, "发现新版本 v" + self.update_info["ver"],
+                if self.update_info:
+                    title = "发现新版本 v" + self.update_info["ver"]
+                else:
+                    title = note
+                self._text(mem, title,
                            (ub[0] + self.P(10), ub[1], L["upd_btn"][0] - self.P(6), ub[3]),
                            12, C_BLUE)
                 bb = L["upd_btn"]
-                if self.update_state == "downloading":
-                    label = "%d%%" % self.dl_percent
-                elif self.update_state == "done":
-                    label = "打开"
-                else:
-                    label = "下载"
                 self._round(mem, bb, C_BLUE, 5)
-                self._text(mem, label, bb, 12, (255, 255, 255),
+                self._text(mem, "查看", bb, 12, (255, 255, 255),
                            align=DT_CENTER, weight=500)
 
             # ---- 地址行
             ab = L["addr"]
             self._round(mem, ab, C_PRESS if self._pressed == "copy" else C_CHIP, 6)
-            self._text(mem, "%s:%d" % (lan_ip(), self.host.port),
+            self._text(mem, "%s:%d" % (self._ip(), self.host.port),
                        (ab[0] + self.P(8), ab[1], L["copy"][0] - self.P(2), ab[3]),
                        12, C_TEXT, face="Consolas")
             copied = time.time() < self._copied_until
@@ -830,7 +882,7 @@ class Tray:
                 pressed = self._pressed == "fwrow"
                 self._round(mem, fb, (243, 232, 208) if pressed else C_WARN_BG, 7,
                             border=C_WARN_BD)
-                self._text(mem, "手机连不上？点这里修复防火墙",
+                self._text(mem, "手机连不上？点这里放行防火墙",
                            (fb[0] + self.P(9), fb[1], fb[2] - self.P(6), fb[3]),
                            11, C_WARN_TX, weight=500)
 
@@ -1022,11 +1074,17 @@ class Tray:
     def _tip(self):
         url = self._url()
         if self.state == "ok":
-            return "%s v%s · %s" % (self.host.title, self.host.version, url)
+            return "%s v%s · %s · 手机已连" % (self.host.title, self.host.version, url)
+        if self.state == "ready":
+            tail = "手机未连" if self.net_ok is not None else "手机未连（防火墙未验证）"
+            return "%s v%s · %s · %s" % (self.host.title, self.host.version, url, tail)
         return "%s %s · 点我查看 · %s" % (self.host.title, self._status_text(), url)
 
     def _icon_for(self, state):
         color = {"starting": C_AMBER, "ok": (192, 221, 151),
+                 "ready": (192, 221, 151),             # 绿：服务就绪，手机还没连过
+                 "unverified": C_AMBER,                # 黄：服务在，还没被手机验证
+                 "blocked": (243, 199, 118),           # 黄：服务在，够不着
                  "down": (240, 149, 149)}.get(state, C_GRAY)
         key = (state, self.dpi)
         if key not in self.hicon:
@@ -1035,12 +1093,15 @@ class Tray:
         return self.hicon[key]
 
     def balloon(self, title, text, level=NIIF_INFO):
-        nid = self._nid()
-        nid.uFlags = NIF_INFO
-        nid.szInfo = text[:250]
-        nid.szInfoTitle = title[:62]
-        nid.dwInfoFlags = level
-        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        """不弹系统通知：结论只写进面板，避免重复打扰。
+
+        保留这个名字是因为调用点很多，行为统一在这里收口。以前走
+        Shell_NotifyIcon(NIF_INFO)，Windows 会把消息塞进通知中心，同一条
+        "检查更新"能堆好几条；现在只改面板上的那一行。
+        """
+        self._set_note("%s：%s" % (title, text), 12)
+        if self.hwnd and user32.IsWindowVisible(self.hwnd):
+            user32.InvalidateRect(self.hwnd, None, True)
 
     def set_state(self, st):
         if st == self.state:
@@ -1049,6 +1110,20 @@ class Tray:
         self._refresh_icon()
         if user32.IsWindowVisible(self.hwnd):
             user32.InvalidateRect(self.hwnd, None, True)
+
+    def _sync_state(self):
+        """端口通不通 × 防火墙通不通 = 三档状态。
+
+        防火墙那一路是异步的（净探一次几百毫秒），所以不能在探测线程里决定，
+        每次有个新结论就回来重算一遍。
+        """
+        st = getattr(self, "_want", self.state)
+        if st == "ok":
+            if self.net_ok is False:
+                st = "blocked"
+            elif not self._phone():
+                st = "ready"
+        self.set_state(st)
 
     # ---------------- 探测线程
 
@@ -1068,8 +1143,10 @@ class Tray:
                     self._want = "down"
                 elif time.time() - self._started_at < 12:
                     self._want = "starting"
-            # 防火墙状态查一次要几百毫秒，别每 5 秒都查；每 6 轮（约 30 秒）一次
-            if n % 6 == 0 and hasattr(self.host, "net_ok"):
+            # net_ok 现在只是读服务里的缓存（那边后台 30 秒刷一次），代价基本为零，
+            # 每轮都看。以前每 6 轮（约 30 秒）才看一次 —— 用户在向导里修好防火墙后，
+            # 面板要等半分钟才从黄变绿，看着像没修好。
+            if hasattr(self.host, "net_ok"):
                 try:
                     nk = self.host.net_ok()
                 except Exception:
@@ -1110,19 +1187,31 @@ class Tray:
                         break
                 self.update_info = {"ver": tag, "asset": asset, "page": page}
                 self.update_state = "ready"
+                self._set_note("发现新版本 v%s，点「查看」看更新内容" % tag, 30)
             else:
                 self.update_state = "idle"
+                self._set_note("已是最新版本 v" + str(self.host.version))
                 self._post_balloon("已是最新版本", "当前 v%s 就是最新版。" %
                                    self.host.version)
         except Exception as exc:
             self.update_state = "idle"
+            self._set_note("连不上 GitHub，点「查看」手动打开")
             self._post_balloon("检查更新失败",
                                "连不上 GitHub（%s）。可以手动打开 %s" %
                                (_short(exc), GH_PAGE), NIIF_WARNING)
         if self.hwnd:
             user32.PostMessageW(self.hwnd, WM_UPDATE, 0, 0)
 
+    def open_release(self):
+        """方案 A：只负责把用户送到 Release 页看公告，下载交给用户。
+
+        自动下载+替换要处理文件占用和回滚，风险比这个大得多，先不做。
+        """
+        info = self.update_info or {}
+        open_path(info.get("page") or GH_PAGE)
+
     def start_download(self):
+        """方案 B（后台下载 + 自动替换）预留，当前界面不走这条路。"""
         if not self.update_info or self.update_state in ("downloading",):
             return
         if self.update_state == "done":
@@ -1173,9 +1262,10 @@ class Tray:
             user32.PostMessageW(self.hwnd, WM_DLDONE, 0, 0)
 
     def _post_balloon(self, title, text, level=NIIF_INFO):
-        self._balloon_q = (title, text, level)
+        # 后台线程只改字段 + 通知界面重画，不碰系统通知
+        self._set_note("%s：%s" % (title, text), 12)
         if self.hwnd:
-            user32.PostMessageW(self.hwnd, WM_DLDONE, 1, 0)
+            user32.PostMessageW(self.hwnd, WM_UPDATE, 0, 0)
 
     # ---------------- 右键菜单
 
@@ -1269,8 +1359,8 @@ class Tray:
         elif key == "fwrow":
             self._fix_firewall()
             return
-        elif key == "upd_btn":
-            self.start_download()
+        elif key in ("upd", "upd_btn"):
+            self.open_release()
         user32.InvalidateRect(self.hwnd, None, True)
 
     def _fix_firewall(self):
@@ -1279,12 +1369,19 @@ class Tray:
             ok = bool(self.host.fix_firewall())
         except Exception:
             ok = False
-        self.net_ok = True if ok else False
-        self._apply_region()                    # 提示条要消失，面板得缩回去
+        # 不直接把 net_ok 设成 True：提权命令是异步的，"提交成功"不等于"已验证"。
+        # 读回服务里的真实状态（可能是 True，也可能还是 None=等手机确认）。
+        try:
+            self.net_ok = self.host.net_ok()
+        except Exception:
+            self.net_ok = None if ok else False
+        self._sync_state()
+        self._resize_panel()                    # 提示条要消失，面板得缩回去
+        why = getattr(self.host, "fw_last_detail", "") or ""
         self.balloon(
-            "防火墙已放行" if ok else "没修成功",
-            "手机现在可以访问了。" if ok else
-            "可能取消了管理员授权。也可以点右上角「?」进向导第 1 步重试。",
+            "已提交放行" if ok else "没修成功",
+            (why or "用手机打开页面试试。") if ok else
+            (why or "可能取消了管理员授权。") + " 也可以点右上角「?」进向导第 1 步重试。",
             NIIF_INFO if ok else NIIF_WARNING)
 
     def _quit(self):
@@ -1321,11 +1418,12 @@ class Tray:
                 return 0
 
             if msg == WM_PROBE:
-                self.set_state(getattr(self, "_want", self.state))
+                self._sync_state()
                 return 0
 
             if msg == WM_NET:
-                self._apply_region()
+                self._sync_state()
+                self._resize_panel()          # 提示条增减会改高度，光重绘会被切掉
                 user32.InvalidateRect(self.hwnd, None, True)
                 return 0
 
@@ -1336,21 +1434,14 @@ class Tray:
                 return 0
 
             if msg == WM_UPDATE:
-                if self.update_info:
-                    self._resize_panel()
-                    self.balloon("发现新版本",
-                                 "v%s 可以更新了，点托盘图标看详情。" %
-                                 self.update_info["ver"])
-                elif user32.IsWindowVisible(self.hwnd):
-                    user32.InvalidateRect(self.hwnd, None, True)
+                # 用户刚点了「检查更新」，无论如何都要把结论摆到他面前。
+                # 不弹系统通知：面板上那一行就是唯一反馈。
+                if not user32.IsWindowVisible(self.hwnd):
+                    self._show_panel()
+                self._resize_panel()
                 return 0
 
             if msg in (WM_DLPROG, WM_DLDONE):
-                if msg == WM_DLDONE and wparam == 1:
-                    q = getattr(self, "_balloon_q", None)
-                    if q:
-                        self._balloon_q = None
-                        self.balloon(q[0], q[1], q[2])
                 if user32.IsWindowVisible(self.hwnd):
                     user32.InvalidateRect(self.hwnd, None, True)
                 return 0
