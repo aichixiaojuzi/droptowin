@@ -63,7 +63,7 @@ Every version is on the [Releases](https://github.com/aichixiaojuzi/droptowin/re
 
 **EXE build (no Python needed)**
 
-1. Run the `DropToWin-Setup-1.1.0.exe` you just downloaded
+1. Double-click `DropToWin-Setup-1.1.0.exe`
 2. Keep the default folder (`%LOCALAPPDATA%\DropToWin`) unless you have a reason not to
 3. Tick "Launch" when it finishes - the setup wizard opens on first run
 
