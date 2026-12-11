@@ -2,7 +2,7 @@
 
 > Send files, photos and clipboard text between an iPhone and a Windows PC over your local network. No cloud, no account, no app to install on the phone.
 
-[中文](README.md) · [Config example](_tools/config.example.json) · v1.1.0
+[中文](README.md) · [Download](https://github.com/aichixiaojuzi/droptowin/releases/latest) · [Config example](_tools/config.example.json) · v1.1.0
 
 | Phone web page: open and go | Files copied on the PC, downloadable on the phone |
 |---|---|
@@ -52,9 +52,18 @@ pip install pillow pillow-heif
 
 ## Install
 
+**Download first**
+
+| You want | Grab it | Good for |
+|---|---|---|
+| EXE installer | [`DropToWin-Setup-1.1.0.exe`](https://github.com/aichixiaojuzi/droptowin/releases/latest/download/DropToWin-Setup-1.1.0.exe) | No Python needed, just double-click |
+| Script build zip | [`DropToWin-v1.1.0.zip`](https://github.com/aichixiaojuzi/droptowin/releases/latest/download/DropToWin-v1.1.0.zip) | Already have Python, unzip and go |
+
+Every version is on the [Releases](https://github.com/aichixiaojuzi/droptowin/releases) page. Then follow whichever section below matches what you downloaded.
+
 **EXE build (no Python needed)**
 
-1. Run `DropToWin-Setup-<version>.exe`
+1. Run the `DropToWin-Setup-1.1.0.exe` you just downloaded
 2. Keep the default folder (`%LOCALAPPDATA%\DropToWin`) unless you have a reason not to
 3. Tick "Launch" when it finishes - the setup wizard opens on first run
 

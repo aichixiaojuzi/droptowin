@@ -2,7 +2,7 @@
 
 > 在 iPhone 和 Windows 之间传文件、照片、剪贴板文字。全程走局域网，不经过任何云服务，没有账号，不装手机 App。
 
-[English](README.en.md) · [配置示例](_tools/config.example.json) · v1.1.0
+[English](README.en.md) · [下载](https://github.com/aichixiaojuzi/droptowin/releases/latest) · [配置示例](_tools/config.example.json) · v1.1.0
 
 | 手机网页：打开就能收发 | 电脑上复制的文件，手机上直接下载 |
 |---|---|
@@ -51,9 +51,18 @@ pip install pillow pillow-heif
 
 ## 安装
 
+### 先下载
+
+| 你要的 | 点这里 | 适合 |
+|---|---|---|
+| EXE 安装包 | [`DropToWin-Setup-1.1.0.exe`](https://github.com/aichixiaojuzi/droptowin/releases/latest/download/DropToWin-Setup-1.1.0.exe) | 不想装 Python，双击就能用 |
+| 脚本版压缩包 | [`DropToWin-v1.1.0.zip`](https://github.com/aichixiaojuzi/droptowin/releases/latest/download/DropToWin-v1.1.0.zip) | 已经有 Python，解压即用 |
+
+全部版本和历史记录在 [Releases](https://github.com/aichixiaojuzi/droptowin/releases) 页。下载之后按下面「EXE 版」或「脚本版」对应的一节做。
+
 ### EXE 版（推荐，不需要 Python）
 
-1. 双击 `DropToWin-Setup-<版本>.exe`
+1. 双击刚下的 `DropToWin-Setup-1.1.0.exe`
 2. 选安装位置（默认 `C:\Users\<你>\AppData\Local\DropToWin`，直接下一步就行）
 3. 装完勾「立即启动」，会弹出配置向导
 
