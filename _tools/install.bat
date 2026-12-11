@@ -28,7 +28,7 @@ if not defined PY (
 if not defined PY (
     echo.
     echo    Python was not found.
-    echo    Install Python 3.9+ first, or use the Setup build.
+    echo    Install Python 3.10+ first, or use the Setup build.
     echo.
     pause
     exit /b 1

@@ -71,7 +71,7 @@ pip install pillow pillow-heif
 > 不要装到 `C:\Program Files`：那里要管理员权限，而且程序目录不可写，
 > `收件箱`/`logs` 会没法写。默认目录就是最合适的。
 
-### 脚本版（需要 Python 3.9+）
+### 脚本版（需要 Python 3.10+）
 
 1. 下载本项目，解压到任意位置，例如 `D:\iPhone`
 2. 双击最外层的 `安装.bat`

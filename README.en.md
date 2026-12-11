@@ -69,7 +69,7 @@ Every version is on the [Releases](https://github.com/aichixiaojuzi/droptowin/re
 
 The installer creates `收件箱` / `文本`, registers an entry under Settings > Apps, and never asks for administrator rights. Do **not** install into `C:\Program Files`: it needs admin and the folder is not writable, so the inbox would break.
 
-**Script build (needs Python 3.9+)**
+**Script build (needs Python 3.10+)**
 
 1. Download and unzip anywhere, e.g. `D:\iPhone`
 2. Double-click `_tools\install.bat`
