@@ -38,7 +38,8 @@ DisableProgramGroupPage=yes
 DisableDirPage=no
 PrivilegesRequired=lowest
 UsePreviousAppDir=yes
-OutputDir=..\..
+; 产物统一放仓库同级的 droptowin-releases\（与 pack.py 一致），不再散在盘根
+OutputDir=..\..\droptowin-releases
 OutputBaseFilename=DropToWin-Setup-{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes

@@ -7,9 +7,9 @@
 1.1.0 起不再有"绿色版 exe zip"：EXE 只通过 Inno Setup 安装包分发
 （`installer\\DropToWin.iss` 由 `iscc` 编译），所以这里只负责脚本版。
 
-产物（放在仓库所在盘的根目录）：
+产物（放在仓库同级的 droptowin-releases\\ 目录）：
 
-    <盘>:\\DropToWin-v<版本>.zip     脚本版（入口 + 使用说明 + _tools）
+    ..\\droptowin-releases\\DropToWin-v<版本>.zip     脚本版（入口 + 使用说明 + _tools）
 """
 
 import hashlib
@@ -68,7 +68,10 @@ def build_py_zip(out):
 
 def main():
     ver = read_version()
-    outdir = os.path.splitdrive(REPO)[0] + os.sep
+    # 产物统一放仓库同级的 droptowin-releases\，不再散在盘根
+    outdir = os.environ.get("DTW_OUT") or os.path.join(
+        os.path.dirname(os.path.normpath(REPO)), "droptowin-releases")
+    os.makedirs(outdir, exist_ok=True)
     z_py = os.path.join(outdir, "DropToWin-v%s.zip" % ver)
 
     build_py_zip(z_py)

@@ -3,7 +3,7 @@
 这份是给改代码的人看的。普通用户只需要 `README.md`。
 
 - 用户向说明：`README.md`（中文）/ `README.en.md`（英文）
-- 交接文档（当前进度、待办、踩过的坑）：`交接-新对话用.md`
+- 交接文档（当前进度、待办、踩过的坑）：**不进仓库**，另存在仓库同级的 `droptowin-md\`（个人运维内容，公开仓库只留本节以下的对外说明）
 - 项目结构、接口、打包、必踩的坑都在下面
 
 ---
@@ -155,9 +155,9 @@ The result is `DropToWin.exe`; the data folder is the parent of wherever the exe
 
 一条命令：双击根目录 `打包.bat`（约 8–12 分钟）。它做三件事：
 
-1. `--standalone` 编译到 `E:\iPhone\_build\droptowin.dist\`
-2. `iscc` 把 dist 打成 `E:\DropToWin-Setup-<版本>.exe`（没装 Inno 就跳过）
-3. `pack.py` 打脚本版 `E:\DropToWin-v<版本>.zip`
+1. `--standalone` 编译到 `_build\droptowin.dist\`（`DTW_BUILD` 可覆盖，默认仓库内 `_build\`）
+2. `iscc` 把 dist 打成 `..\droptowin-releases\DropToWin-Setup-<版本>.exe`（没装 Inno 就跳过）
+3. `pack.py` 打脚本版 `..\droptowin-releases\DropToWin-v<版本>.zip`
 
 不再有 onefile / 绿色版。单文件每次启动都要解压到 `%LOCALAPPDATA%\DropToWin1xx`，
 在杀软眼里就是"往 AppData 写 exe 再调 netsh"，火绒会反复弹（实测勾了"记住"也没用）；

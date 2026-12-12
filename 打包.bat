@@ -21,7 +21,7 @@ rem
 rem  Keep this file pure ASCII (cmd.exe reads .bat in the OEM codepage).
 rem ============================================================
 
-if not defined DTW_BUILD set "DTW_BUILD=E:\iPhone\_build"
+if not defined DTW_BUILD set "DTW_BUILD=%~dp0_build"
 
 set "PY="
 for %%V in (316 315 314 313 312 311 310 39) do (
