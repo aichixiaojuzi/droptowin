@@ -21,6 +21,16 @@ _backup/
 # 个人笔记，不进仓库
 随手传.md
 
+# 个人开发文档（交接 / 待办 / 内部笔记），只存 E:\droptowin-md\，不进仓库
+/交接-*.md
+/待办-*.md
+/*-内部.md
+
+# 归档产物与安装验证临时目录
+/releases/
+/test-setup-check/
+*.tmp
+
 # Python
 __pycache__/
 *.py[cod]
